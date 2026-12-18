@@ -1,0 +1,29 @@
+schema_version = 1
+name = "claude-code"
+version = "2.1.352"
+provider_api = "anthropic-messages"
+
+[install]
+# The npm package is a wrapper; npm also installs the native linux-arm64 binary
+# from its optional dependencies. Requires Node.js >= 18 (trixie ships 20.x).
+apt_packages = ["nodejs", "npm", "ca-certificates"]
+commands = [
+  "npm install --global --no-fund --no-audit --no-update-notifier @anthropic-ai/claude-code@{version}",
+]
+verify = "claude --version"
+inventory = "npm ls --global --all --json"
+network = ["deb.debian.org", "registry.npmjs.org"]
+
+[run]
+env = { DISABLE_AUTOUPDATER = "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1" }
+gateway_env = { ANTHROPIC_BASE_URL = "{gateway_url}", ANTHROPIC_AUTH_TOKEN = "{attempt_token}" }
+command = [
+  "claude", "--print",
+  "--model", "{model}",
+  "--output-format", "stream-json", "--verbose",
+  # The microVM is the sandbox; the agent's own permission prompts would block a headless run.
+  "--dangerously-skip-permissions",
+]
+prompt = "stdin"
+output = "claude-stream-json"
+collect = ["~/.claude/projects"]

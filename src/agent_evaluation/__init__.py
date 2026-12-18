@@ -1,2 +1,1 @@
-def main() -> None:
-    print("Hello from agent-evaluation!")
+"""Evaluation framework for coding agents on the Django benchmark."""
