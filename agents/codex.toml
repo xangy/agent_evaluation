@@ -31,6 +31,9 @@ collect = []
 [run.files]
 "~/.codex/config.toml" = '''
 model_provider = "eval_gateway"
+# The gateway refuses provider-side tools (ADR-0005). Codex otherwise adds its
+# web_search tool to every request, which fails the whole run.
+web_search = "disabled"
 
 [model_providers.eval_gateway]
 name = "Evaluation gateway"

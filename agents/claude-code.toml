@@ -16,7 +16,6 @@ network = ["deb.debian.org", "registry.npmjs.org"]
 
 [run]
 env = { DISABLE_AUTOUPDATER = "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1" }
-gateway_env = { ANTHROPIC_BASE_URL = "{gateway_url}", ANTHROPIC_AUTH_TOKEN = "{attempt_token}" }
 command = [
   "claude", "--print",
   "--model", "{model}",
@@ -27,3 +26,21 @@ command = [
 prompt = "stdin"
 output = "claude-stream-json"
 collect = ["~/.claude/projects"]
+
+# WebSearch is a provider-side tool, which the gateway refuses, and WebFetch has no
+# network in the microVM. Deny both so the agent does not spend turns on them.
+[run.files]
+"~/.claude/settings.json" = '''
+{{"permissions": {{"deny": ["WebSearch", "WebFetch"]}}}}
+'''
+
+# Claude Code also makes background calls (titles, summaries, subagents) with its
+# "haiku", "sonnet" and "opus" defaults; route all of them to the attempt's model,
+# because the gateway refuses models that were not granted to the attempt.
+[run.gateway_env]
+ANTHROPIC_BASE_URL = "{gateway_url}"
+ANTHROPIC_AUTH_TOKEN = "{attempt_token}"
+ANTHROPIC_DEFAULT_HAIKU_MODEL = "{model}"
+ANTHROPIC_DEFAULT_SONNET_MODEL = "{model}"
+ANTHROPIC_DEFAULT_OPUS_MODEL = "{model}"
+CLAUDE_CODE_SUBAGENT_MODEL = "{model}"
