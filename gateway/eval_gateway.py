@@ -150,6 +150,36 @@ def _ending(response: Any) -> dict[str, Any]:
     return {}
 
 
+def _first(obj: Any, *paths: tuple[str, ...]) -> Any:
+    for path in paths:
+        value = obj
+        for key in path:
+            value = _get(value, key) if value is not None else None
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return value
+    return None
+
+
+def _usage_details(response: Any) -> dict[str, Any]:
+    """Cached and reasoning tokens; None when the provider does not report them."""
+    usage = _get(response, "usage") if response is not None else None
+    if usage is None:
+        return {"cached_tokens": None, "reasoning_tokens": None}
+    return {
+        "cached_tokens": _first(
+            usage,
+            ("prompt_tokens_details", "cached_tokens"),
+            ("input_tokens_details", "cached_tokens"),
+            ("cache_read_input_tokens",),
+        ),
+        "reasoning_tokens": _first(
+            usage,
+            ("completion_tokens_details", "reasoning_tokens"),
+            ("output_tokens_details", "reasoning_tokens"),
+        ),
+    }
+
+
 class EvalGatewayHandler(CustomLogger):
     async def async_pre_call_hook(self, user_api_key_dict: UserAPIKeyAuth, cache: Any, data: dict, call_type: Any):
         attempt = user_api_key_dict.key_alias
@@ -203,10 +233,16 @@ class EvalGatewayHandler(CustomLogger):
             "cache_hit": payload.get("cache_hit"),
             "error": payload.get("error_str"),
             "request_id": payload.get("id"),
+            "cached_tokens": None,
+            "reasoning_tokens": None,
         }
         try:
-            record.update(_ending(response))
+            record.update(_usage_details(response))
         except Exception:  # never lose the record over a response shape we do not know
+            pass
+        try:
+            record.update(_ending(response))
+        except Exception:
             pass
         INFERENCE_DIR.mkdir(parents=True, exist_ok=True)
         with _lock, open(INFERENCE_DIR / f"{attempt}.jsonl", "a", encoding="utf-8") as log:

@@ -193,3 +193,29 @@ def test_logs_how_each_reply_ended_without_its_content(hooks, response, expected
     asyncio.run(hooks.handler.async_log_success_event(kwargs, response, 0, 1))
     record = json.loads((hooks.tmp / "inference" / "attempt-2.jsonl").read_text().splitlines()[-1])
     assert {k: record[k] for k in expected} == expected
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (  # chat completions
+            {"usage": {"prompt_tokens_details": {"cached_tokens": 64}, "completion_tokens_details": {"reasoning_tokens": 9}}},
+            {"cached_tokens": 64, "reasoning_tokens": 9},
+        ),
+        (  # responses
+            {"usage": {"input_tokens_details": {"cached_tokens": 32}, "output_tokens_details": {"reasoning_tokens": 4}}},
+            {"cached_tokens": 32, "reasoning_tokens": 4},
+        ),
+        (  # anthropic messages
+            {"usage": {"cache_read_input_tokens": 128, "input_tokens": 10}},
+            {"cached_tokens": 128, "reasoning_tokens": None},
+        ),
+        ({"usage": {"prompt_tokens": 5}}, {"cached_tokens": None, "reasoning_tokens": None}),
+        (None, {"cached_tokens": None, "reasoning_tokens": None}),
+    ],
+)
+def test_logs_cached_and_reasoning_tokens_only_when_reported(hooks, response, expected):
+    kwargs = {"standard_logging_object": {"metadata": {"user_api_key_alias": "attempt-3"}}}
+    asyncio.run(hooks.handler.async_log_success_event(kwargs, response, 0, 1))
+    record = json.loads((hooks.tmp / "inference" / "attempt-3.jsonl").read_text().splitlines()[-1])
+    assert {k: record[k] for k in expected} == expected

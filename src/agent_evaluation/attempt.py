@@ -32,6 +32,7 @@ GUEST_HOME = f"/home/{GUEST_USER}"
 SUBMISSION_PATH = f"{GUEST_WORKSPACE}/submission.patch"
 SNAPSHOT_PATH = "/root/submission.snapshot"
 MAX_OUTPUT_BYTES = 32 * 1024 * 1024  # per stream; the rest is cut and noted
+MAX_LAST_LINE = 500
 
 TASK_TEMPLATE = """\
 You are working in /workspace, a git repository with the source code of Django at
@@ -119,6 +120,8 @@ class OutputLog:
             info["path"] = str(self.path)
         if self.bytes > MAX_OUTPUT_BYTES:
             info["truncated_at"] = MAX_OUTPUT_BYTES
+        if self.last_line:  # untrusted agent output: cut short, for notes on how the run ended
+            info["last_line"] = self.last_line[:MAX_LAST_LINE]
         return info
 
 

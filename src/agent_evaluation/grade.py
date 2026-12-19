@@ -16,11 +16,12 @@ Done so far, for each dataset row:
 7. collect /workspace/submission.patch, and nothing else, from the microVM;
 8. revoke the token, copy the attempt's inference log out of the gateway and
    destroy the microVM;
-9. sanitize the submission patch into the evaluation patch (ADR-0008) and append
-   the attempt to `var/runs/<run-id>/attempts.jsonl` (see records.py).
+9. sanitize the submission patch into the evaluation patch (ADR-0008);
+10. run the hidden tests against the evaluation patch in a fresh, offline
+    evaluation microVM built from the environment image (evaluation.py), and
+    append the attempt to `var/runs/<run-id>/attempts.jsonl` (see records.py).
 
-The gateway is destroyed after the last task. Still to come: grade the evaluation
-patch in an offline evaluation sandbox (ADR-0009, ADR-0010).
+The gateway is destroyed after the last task.
 """
 
 from __future__ import annotations
@@ -31,7 +32,6 @@ import hashlib
 import json
 import os
 import secrets
-import shlex
 import sys
 import time
 from collections.abc import Sequence
@@ -42,6 +42,15 @@ from typing import TextIO
 from agent_evaluation.agents import AgentDefinition, AgentDefinitionError, load_agent
 from agent_evaluation.attempt import TASK_TEMPLATE, collect_submission, render_task, run_agent
 from agent_evaluation.dataset import Dataset, DatasetError, Instance, load_dataset, patch_paths
+from agent_evaluation.evaluation import (
+    DEFAULT_TEST_TIMEOUT,
+    GRADED_CLASSIFICATIONS,
+    MAX_TEST_TIMEOUT,
+    eval_sandbox_name,
+    not_run,
+    print_tests,
+    run_hidden_tests,
+)
 from agent_evaluation.gateway import (
     GATEWAY_DIR,
     GUEST_CHECK,
@@ -74,8 +83,17 @@ from agent_evaluation.sandbox import (
     SandboxError,
     execution_sandbox,
 )
+from agent_evaluation.notes import RULES_VERSION, describe_notes, diagnose
 from agent_evaluation.records import RunRecorder, file_info, inference_summary, new_run_id, sha256, utc
-from agent_evaluation.sources import Fetch, SourceError, download_source, fetch_requirements, http_fetch
+from agent_evaluation.sources import (
+    GUEST_ARCHIVE,
+    Fetch,
+    SourceError,
+    download_source,
+    fetch_requirements,
+    http_fetch,
+    provision_script,
+)
 from agent_evaluation.submission import sanitize
 
 DEFAULT_DATASET = Path("benchmarks/dataset.jsonl")
@@ -83,7 +101,6 @@ DEFAULT_AGENTS = Path("agents")
 DEFAULT_VAR = Path("var")
 BENCHMARK_DOCKERFILE = Path("benchmarks/Dockerfile")
 DEFAULT_GATEWAY = GATEWAY_DIR / "gateway.toml"
-GUEST_ARCHIVE = "/tmp/source.tar.gz"
 PROVISION_TIMEOUT = 600
 CHECK_TIMEOUT = 600
 DEFAULT_AGENT_TIMEOUT = 60 * 60
@@ -133,6 +150,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"deadline for each agent run (default {DEFAULT_AGENT_TIMEOUT})",
     )
     parser.add_argument(
+        "--test-timeout",
+        type=float,
+        default=DEFAULT_TEST_TIMEOUT,
+        metavar="SECONDS",
+        help=f"deadline for each hidden-test run (default {DEFAULT_TEST_TIMEOUT})",
+    )
+    parser.add_argument(
+        "--no-tests", action="store_true", help="do not run the hidden tests on the evaluation patch"
+    )
+    parser.add_argument(
         "--check-only", action="store_true", help="only check the sandbox and gateway; do not run the agent"
     )
     parser.add_argument("--dry-run", action="store_true", help="print builds and sandbox operations without running them")
@@ -162,6 +189,8 @@ def main(
         gateway_image = gateway_tag(args.gateway.parent)
         if not 0 < args.agent_timeout <= MAX_AGENT_TIMEOUT:
             raise GatewayError(f"--agent-timeout must be between 1 and {MAX_AGENT_TIMEOUT} seconds")
+        if not 0 < args.test_timeout <= MAX_TEST_TIMEOUT:
+            raise GatewayError(f"--test-timeout must be between 1 and {MAX_TEST_TIMEOUT} seconds")
     except (AgentDefinitionError, DatasetError, GatewayError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -184,7 +213,10 @@ def main(
         builder = ImageBuilder(runner, BENCHMARK_DOCKERFILE)
         build_images(environments, agent, runner, args.var, out)
         build_gateway_image(builder, gateway_image, args.gateway.parent, out)
+        tests = not (args.no_tests or args.check_only)
         tags = [environment.sandbox_tag for environment in environments.values()] + [gateway_image]
+        if tests:  # evaluation microVMs use the environment image, without the agent
+            tags += [environment.env_tag for environment in environments.values()]
         recorder = None
         if not args.check_only:
             recorder = RunRecorder(args.var / "runs", new_run_id(agent.name, agent.version, model), runner.dry_run)
@@ -205,6 +237,8 @@ def main(
             runner.dry_run,
             recorder,
             args.agent_timeout,
+            tests,
+            args.test_timeout,
         )
         failures = asyncio.run(
             run_all(run, environments, rows, builder, tags, gateway_image, keys, http_get)
@@ -212,6 +246,14 @@ def main(
     except (PreflightError, CommandError, SourceError, SandboxError, GatewayError, ImportError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    if run.recorder is not None:
+        totals = run.recorder.write_summary(run.records)["totals"]
+        print(describe_totals(totals), file=out)
+        if not run.dry_run:
+            print(f"summary  {run.recorder.dir / 'summary.json'}", file=out)
+    if run.tests:
+        print(f"resolved {len(run.resolved)} of {len(rows)} tasks" + (f": {', '.join(run.resolved)}" if run.resolved else ""),
+              file=out)
     if failures:
         print(f"{len(failures)} of {len(rows)} tasks failed: {', '.join(failures)}", file=out)
         return 1
@@ -322,6 +364,10 @@ class Run:
     dry_run: bool = False
     recorder: RunRecorder | None = None  # None: --check-only, the agent does not run
     agent_timeout: float = DEFAULT_AGENT_TIMEOUT
+    tests: bool = True  # run the hidden tests on each evaluation patch
+    test_timeout: float = DEFAULT_TEST_TIMEOUT
+    resolved: list[str] = field(default_factory=list)
+    records: list[dict[str, object]] = field(default_factory=list)
 
 
 def run_metadata(
@@ -359,6 +405,12 @@ def run_metadata(
         },
         "task_template_sha256": sha256(TASK_TEMPLATE.encode()),
         "agent_timeout": args.agent_timeout,
+        "tests": {
+            "enabled": not (args.no_tests or args.check_only),
+            "timeout": args.test_timeout,
+            "command": "PYTHONPATH=/workspace python runtests.py --settings=test_sqlite --parallel=1 --noinput -v 2 "
+            "<FAIL_TO_PASS and PASS_TO_PASS>; gis_tests with test_spatialite",
+        },
         "microsandbox": DryRunBackend.version(),
     }
 
@@ -413,7 +465,7 @@ async def run_tasks(
     rows: Sequence[Instance],
 ) -> list[str]:
     out = run.out
-    image_for = {row.instance_id: env.sandbox_tag for env in environments.values() for row in env.rows}
+    image_for = {row.instance_id: env for env in environments.values() for row in env.rows}
     failures: list[str] = []
     for number, row in enumerate(rows, start=1):
         prefix = f"[{number}/{len(rows)}]"
@@ -432,7 +484,7 @@ async def run_tasks(
     return failures
 
 
-async def run_task(run: Run, gateway: Gateway, row: Instance, image: str, prefix: str) -> None:
+async def run_task(run: Run, gateway: Gateway, row: Instance, environment: Environment, prefix: str) -> None:
     """One attempt. With a recorder, its record is appended even if the attempt fails."""
     record: dict[str, object] = {
         "instance_id": row.instance_id,
@@ -440,24 +492,27 @@ async def run_task(run: Run, gateway: Gateway, row: Instance, image: str, prefix
         "agent": run.agent.name,
         "agent_version": run.agent.version,
         "model": run.model,
-        "image": image,
+        "image": environment.sandbox_tag,
         "started_at": utc(time.time()),
     }
     try:
-        await attempt_task(run, gateway, row, image, prefix, record)
+        await attempt_task(run, gateway, row, environment, prefix, record)
     except BaseException as exc:
         record["error"] = f"{type(exc).__name__}: {exc}"
         raise
     finally:
         record["ended_at"] = utc(time.time())
+        add_notes(run, record, prefix)
+        run.records.append(record)
         if run.recorder is not None:
             run.recorder.append(record)
 
 
 async def attempt_task(
-    run: Run, gateway: Gateway, row: Instance, image: str, prefix: str, record: dict[str, object]
+    run: Run, gateway: Gateway, row: Instance, environment: Environment, prefix: str, record: dict[str, object]
 ) -> None:
     agent, backend, out = run.agent, run.backend, run.out
+    image = environment.sandbox_tag
     task = row.public_task()
     if run.dry_run:
         archive = run.var / "sources" / f"{task.base_commit}.tar.gz"
@@ -516,12 +571,97 @@ async def attempt_task(
             log.touch()  # every attempt has an inference log, empty if it made no calls
         if log.exists():
             summary = inference_summary(log)
+            summary["tool_time_s"] = tool_time(record.get("agent_run"), summary)
             record["inference"] = summary
-            print(f"{prefix} inference log {log} ({summary['calls']} calls, {summary['failures']} failed)", file=out)
+            print(f"{prefix} inference log {log} ({describe_inference(summary)})", file=out)
             for error in summary["errors"][:3]:
                 print(f"{prefix}   {error['count']}x {error['error'][:200]}", file=out)
-    if collected is not None:
-        record.update(evaluate_submission(row, collected, task_dir, prefix, out))
+    if collected is None:
+        return
+    record.update(evaluate_submission(row, collected, task_dir, prefix, out))
+    if not run.tests:
+        return
+    # The agent's microVM is gone by now: one microVM at a time besides the gateway.
+    evaluation = record["evaluation"]
+    if evaluation["classification"] not in GRADED_CLASSIFICATIONS:
+        tests = not_run(f"evaluation patch {evaluation['classification']}")
+    else:
+        eval_name = eval_sandbox_name(task.instance_id, attempt)
+        print(f"{prefix} tests running in microVM {eval_name} (deadline {run.test_timeout:g}s)", file=out, flush=True)
+        try:
+            tests = await run_hidden_tests(
+                backend,
+                row,
+                image=environment.env_tag,
+                archive=archive,
+                evaluation_patch=evaluation["patch"],
+                name=eval_name,
+                output_dir=None if run.dry_run else task_dir,
+                timeout=run.test_timeout,
+            )
+        except BaseException as exc:
+            record["tests"] = {"status": "error", "reason": f"{type(exc).__name__}: {exc}", "resolved": None}
+            raise
+        print(f"{prefix} microVM {eval_name} deleted", file=out)
+    record["tests"] = tests
+    print_tests(tests, prefix, out)
+    if tests["resolved"]:
+        run.resolved.append(row.instance_id)
+
+
+def add_notes(run: Run, record: dict[str, object], prefix: str) -> None:
+    """Derived notes on how the attempt ended; never allowed to lose the record."""
+    if run.recorder is None or run.dry_run:
+        return
+    try:
+        notes = diagnose(record, run.recorder.task_dir(str(record["instance_id"])))
+    except Exception as exc:  # a rule bug must not cost the attempt its record
+        record["notes"] = {"rules_version": RULES_VERSION, "error": f"{type(exc).__name__}: {exc}", "items": []}
+        return
+    record["notes"] = {"rules_version": RULES_VERSION, "items": notes}
+    if notes:
+        print(f"{prefix} notes {describe_notes(notes)}", file=run.out)
+
+
+def tool_time(agent_run: object, inference: dict[str, object]) -> float | None:
+    """Agent time spent outside model calls (commands, tests); None if either side is unknown."""
+    duration = agent_run.get("duration_s") if isinstance(agent_run, dict) else None
+    model_time = inference.get("model_time_s")
+    if not isinstance(duration, (int, float)) or not isinstance(model_time, (int, float)):
+        return None
+    return round(max(duration - model_time, 0.0), 3)
+
+
+def tokens(count: float) -> str:
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.2f} M"
+    if count >= 1_000:
+        return f"{count / 1_000:.0f} k"
+    return f"{count:g}"
+
+
+def describe_inference(summary: dict[str, object]) -> str:
+    parts = [
+        f"{summary['calls']} calls",
+        f"{summary['failures']} failed",
+        f"${summary['response_cost']:.4f}",
+        f"{tokens(summary['prompt_tokens'])} prompt / {tokens(summary['completion_tokens'])} completion tokens",
+    ]
+    if summary.get("max_prompt_tokens"):
+        parts.append(f"peak context {tokens(summary['max_prompt_tokens'])}")
+    if summary.get("last_finish_reason") is not None:
+        parts.append(f"last reply {summary['last_finish_reason']}")
+    return ", ".join(parts)
+
+
+def describe_totals(totals: dict[str, object]) -> str:
+    text = (
+        f"cost ${totals['cost']:.4f}, {tokens(totals['prompt_tokens'])} prompt / "
+        f"{tokens(totals['completion_tokens'])} completion tokens in {totals['calls']} calls"
+    )
+    if totals["cost_per_resolved"] is not None:
+        text += f", ${totals['cost_per_resolved']:.4f} per resolved task"
+    return text
 
 
 def agent_summary(outcome, output_format: str) -> dict[str, object]:
@@ -599,18 +739,3 @@ async def check_gateway(run: Run, sandbox: object, token: str, prefix: str) -> N
 def sandbox_name(instance_id: str, agent: AgentDefinition) -> str:
     return slug(f"exec-{instance_id}-{agent.name}-{agent.version}")[:128]
 
-
-def provision_script(base_commit: str) -> str:
-    """Unpack the history-free source into the workspace and make one base commit."""
-    message = shlex.quote(f"Base {base_commit}")
-    return (
-        f"tar -xzf {GUEST_ARCHIVE} -C {GUEST_WORKSPACE} --strip-components=1"
-        " && git init -q"
-        " && git add -A"
-        # The commit adds ~10,000 loose objects, over gc.auto (6,700), so git would start
-        # `gc --auto` in the background and the `git gc` below would fail on its lock.
-        # Disable automatic maintenance for the commit and pack in the foreground instead.
-        " && git -c user.name=benchmark -c user.email=benchmark@invalid"
-        f" -c gc.auto=0 -c maintenance.auto=false commit -qm {message}"
-        " && git gc -q"
-    )

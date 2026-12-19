@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shlex
 import tempfile
 import urllib.request
 from collections.abc import Callable
@@ -11,12 +12,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agent_evaluation.dataset import PublicTask
+from agent_evaluation.images import GUEST_WORKSPACE
 
 REQUIREMENTS_URL = "https://raw.githubusercontent.com/{repo}/{commit}/tests/requirements/py3.txt"
 ARCHIVE_URL = "https://github.com/{repo}/archive/{commit}.tar.gz"
 REQUIREMENTS_MAX_BYTES = 1024 * 1024
 ARCHIVE_MAX_BYTES = 256 * 1024 * 1024
 FETCH_TIMEOUT = 120
+GUEST_ARCHIVE = "/tmp/source.tar.gz"  # where the archive is copied in each microVM
 
 Fetch = Callable[[str, int], bytes]
 
@@ -96,3 +99,19 @@ def _atomic_write(path: Path, data: bytes) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def provision_script(base_commit: str) -> str:
+    """Unpack the history-free source into the workspace and make one base commit."""
+    message = shlex.quote(f"Base {base_commit}")
+    return (
+        f"tar -xzf {GUEST_ARCHIVE} -C {GUEST_WORKSPACE} --strip-components=1"
+        " && git init -q"
+        " && git add -A"
+        # The commit adds ~10,000 loose objects, over gc.auto (6,700), so git would start
+        # `gc --auto` in the background and the `git gc` below would fail on its lock.
+        # Disable automatic maintenance for the commit and pack in the foreground instead.
+        " && git -c user.name=benchmark -c user.email=benchmark@invalid"
+        f" -c gc.auto=0 -c maintenance.auto=false commit -qm {message}"
+        " && git gc -q"
+    )

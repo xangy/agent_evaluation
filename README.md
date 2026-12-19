@@ -11,9 +11,10 @@ Commands: `grade` and `evaluate`.
 - It checks from inside the microVM that only the gateway is reachable.
 - It runs the agent on the problem statement until it exits or `--agent-timeout` passes.
 - It collects only `/workspace/submission.patch`, deletes the microVM, and sanitizes the submission patch into the evaluation patch.
-- It records the attempt in `var/runs/<run-id>/`: `run.json`, `attempts.jsonl` (one line per task, both patches inline), and per task `submission.patch`, `evaluation.patch`, `inference.jsonl`, `agent.stdout` and `agent.stderr`.
+- It runs the hidden tests against a `compliant` or `partially_compliant` evaluation patch in a fresh evaluation microVM. That microVM uses the environment image without the agent and has no network. It gets the same source, then `test_patch`, then the evaluation patch (`git apply --check` first). It runs every `FAIL_TO_PASS` and `PASS_TO_PASS` test with the benchmark's command and reads one result per test. The task is resolved only if all of them pass. The run ends with `resolved N of M tasks`.
+- It records the attempt in `var/runs/<run-id>/`: `run.json`, `attempts.jsonl` (one line per task, both patches inline, test results under `tests`, model usage, cost and timing under `inference`), `summary.json` (per-task rows and run totals, including cost per resolved task and note counts). An attempt without a usable submission also gets `notes`: why no patch was submitted, from fixed rules over the end of the logs (last model calls, agent exit), for any agent, for example `empty_reply_after_tool` or `model_call_failed`, and per task `submission.patch`, `evaluation.patch`, `inference.jsonl`, `agent.stdout`, `agent.stderr`, `tests.stdout` and `tests.stderr`.
 
-Grading the evaluation patch is not implemented yet.
+The existing-test regression check (ADR-0010, phase 1) and the code-quality checks (ADR-0011) are not implemented yet.
 
 Prerequisites:
 - Podman with a running machine (`podman machine start`).
@@ -37,6 +38,8 @@ Options:
 - `--gateway` (default `gateway/gateway.toml`).
 - `--smoke`.
 - `--agent-timeout SECONDS` (default 3600).
+- `--test-timeout SECONDS` (default 1800): deadline for each hidden-test run.
+- `--no-tests` (stop after the evaluation patch; no evaluation microVM).
 - `--check-only` (check the sandbox and gateway; do not run the agent).
 - `--dataset` (default `benchmarks/dataset.jsonl`).
 - `--var` (default `var/`, gitignored: caches, build contexts, temporary image archives, `attempts/<id>/inference.jsonl`).

@@ -59,6 +59,7 @@ The image is exported with `podman save` and loaded into microsandbox once. For 
 3. Read stdout and stderr as they arrive and write them straight to `agent.stdout` (raw events of type `run.output`) and `agent.stderr`, up to 32 MiB each. `grade` prints a progress line every minute. At the deadline the agent gets SIGTERM, its output is read for 10 more seconds, then it is killed. Output printed before the deadline is kept.
 4. Kill every `bench` process. Check that `/workspace/submission.patch` is a regular file of at most 1 MiB, snapshot it as root, and copy the snapshot to the host. Nothing else is taken from the guest's filesystem; `run.collect` is not used yet.
 5. Revoke the token and copy the attempt's inference log out of the gateway.
+6. Destroy the microVM. The hidden tests then run in a separate evaluation microVM built from the environment image, without the agent (ADR-0009). Nothing from the agent's microVM is reused except the evaluation patch.
 
 **Record.** With every attempt the store keeps the definition file's sha256, the resolved version, the `verify` output, the inventory and the image digest.
 

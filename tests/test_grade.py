@@ -196,7 +196,18 @@ SUBMISSION = b"""diff --git a/django/utils/text.py b/django/utils/text.py
 
 
 class FakeBackend:
-    def __init__(self, images=(), exit_code=0, copy_error=None, check_exit=0, submission=SUBMISSION, agent_exit=0):
+    def __init__(
+        self,
+        images=(),
+        exit_code=0,
+        copy_error=None,
+        check_exit=0,
+        submission=SUBMISSION,
+        agent_exit=0,
+        test_word=lambda test_id: "ok",
+        test_exit=0,
+        eval_step_failure=None,
+    ):
         from agent_evaluation.sandbox import ExecResult
 
         self.images = set(images)
@@ -212,6 +223,12 @@ class FakeBackend:
         self.agent_exit = agent_exit
         self.agent_runs = []
         self.written = {}
+        self.test_word = test_word  # unittest status word per test ID in the evaluation microVM
+        self.test_exit = test_exit  # runtests exit code; None: deadline passed
+        self.eval_step_failure = eval_step_failure  # text in the step script that should fail
+        self.eval_scripts = []
+        self.eval_stdin = {}
+        self.test_runs = []
 
     async def image_exists(self, tag):
         return tag in self.images
@@ -248,6 +265,13 @@ class FakeBackend:
 
         self.calls.append(("exec", sandbox, user, cwd))
         script = argv[2] if argv[:2] == ["sh", "-c"] else ""
+        if sandbox.startswith("eval-"):
+            self.eval_scripts.append((script, user, cwd))
+            if stdin is not None:
+                self.eval_stdin[script.split()[2]] = stdin.decode()
+            if self.eval_step_failure and self.eval_step_failure in script:
+                return ExecResult(1, "", "error: patch failed: django/utils/text.py:1")
+            return ExecResult(0, "", "")
         if sandbox == "inference-gateway":
             if argv[0] == "python3":
                 self.egress_envs = getattr(self, "egress_envs", []) + [dict(env)]
@@ -273,6 +297,15 @@ class FakeBackend:
         from agent_evaluation.sandbox import StreamResult
 
         self.calls.append(("stream", sandbox, user, cwd))
+        if sandbox.startswith("eval-"):
+            labels = [a for a in argv[7:]]
+            self.test_runs.append({"argv": list(argv), "env": dict(env), "user": user, "cwd": cwd, "timeout": timeout})
+            for label in labels:
+                name = label.rsplit(".", 1)[1]
+                on_stderr(f"{name} ({label}) ... {self.test_word(label)}\n".encode())
+            if self.test_exit is None:
+                return StreamResult(None, True, f"deadline of {timeout:g}s passed")
+            return StreamResult(self.test_exit, False)
         self.agent_runs.append(
             {"argv": list(argv), "env": dict(env), "stdin": stdin, "user": user, "cwd": cwd, "timeout": timeout}
         )
@@ -334,11 +367,14 @@ def test_grade_builds_once_and_cleans_up_every_sandbox(tmp_path, monkeypatch):
     assert code == 0
     assert "images   1 environment, 1 execution-sandbox" in out
     assert len(runner.commands("podman", "build")) == 3  # environment, execution sandbox, gateway
-    assert len(runner.commands("podman", "save")) == 2
-    assert len(backend.ops("load")) == 2
+    assert len(runner.commands("podman", "save")) == 3  # and the environment image, for evaluation
+    assert len(backend.ops("load")) == 3
     assert len(exec_creates(backend)) == 21
-    assert len(backend.ops("create")) == len(backend.ops("destroy")) == 22  # and the gateway
-    assert out.count(" created for ") == out.count(" deleted") == 21
+    evals = [c for c in backend.ops("create") if c[1].startswith("eval-")]
+    assert len(evals) == 21 and all(c[2].startswith("localhost/django-bench-env:") for c in evals)
+    assert len(backend.ops("create")) == len(backend.ops("destroy")) == 43  # and the gateway
+    assert out.count(" created for ") == 21 and out.count(" deleted") == 42
+    assert out.count(" tests resolved ") == 21 and "resolved 21 of 21 tasks" in out
     assert backend.calls[-1] == ("destroy", "inference-gateway")
     task = [c for c in backend.calls if c[0] != "load" and c[1] != "inference-gateway"]
     assert ("exec", "inference-gateway", "root", "/") in backend.calls  # chown/chmod of config and tokens
@@ -375,7 +411,7 @@ def test_grade_skips_existing_images(tmp_path, monkeypatch):
     )
     from agent_evaluation.gateway import gateway_tag
 
-    images = {execution_sandbox_tag(key, agent), gateway_tag()}
+    images = {execution_sandbox_tag(key, agent), gateway_tag(), env_tag(key)}
     runner = FakeRunner(existing={env_tag(key), *images})
     backend = FakeBackend(images=images)
     code, out, runner, backend = _grade(
@@ -790,6 +826,8 @@ def test_grade_records_attempts_without_a_usable_submission(tmp_path, monkeypatc
     assert record["evaluation"]["classification"] == classification
     assert not (_run_dir(tmp_path) / "django__django-21127" / "submission.patch").exists()
     assert not [c for c in backend.calls if c[0] == "copy_out" and c[2] == "/root/submission.snapshot"]
+    (reason,) = record["notes"]["items"]  # why there is no usable submission, from the end of the logs
+    assert reason["code"] == ("submission_unusable" if submission else "ended_without_submission")
 
 
 def test_grade_does_not_copy_oversized_submissions(tmp_path, monkeypatch):
@@ -984,3 +1022,73 @@ def test_gateway_checks_its_own_egress_at_start(tmp_path, monkeypatch):
         {"host": "192.168.1.37", "port": 11434, "tls": False},
     ]
     assert "gateway    ok   reach model server" in out
+
+
+def test_inference_summary_observes_timing_context_and_endings(tmp_path):
+    from agent_evaluation.records import inference_summary
+
+    log = tmp_path / "inference.jsonl"
+    calls = [
+        {"status": "success", "prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110,
+         "response_cost": 0.001, "start_time": 1000.0, "end_time": 1004.0, "response_time": 0.5,
+         "finish_reason": "completed", "output": ["reasoning", "function_call"], "model": "openrouter/x",
+         "cached_tokens": None},
+        {"status": "success", "prompt_tokens": 300, "completion_tokens": 5, "total_tokens": 305,
+         "response_cost": 0.002, "start_time": 1010.0, "end_time": 1012.5, "response_time": 0.4,
+         "finish_reason": "completed", "output": ["message"], "model": "openrouter/x", "cached_tokens": 96},
+        {"status": "failure", "error": "rate limited", "start_time": 1020.0, "end_time": 1021.0},
+    ]
+    log.write_text("".join(json.dumps(c) + "\n" for c in calls) + "not json\n")
+    summary = inference_summary(log)
+    assert summary["calls"] == 3 and summary["failures"] == 1
+    assert summary["prompt_tokens"] == 400 and summary["total_tokens"] == 415
+    assert summary["cached_tokens"] == 96 and summary["reasoning_tokens"] is None
+    assert summary["max_prompt_tokens"] == 300
+    assert summary["model_time_s"] == 7.5  # call wall time, not time to first chunk
+    assert summary["span_s"] == 21.0 and summary["first_call_at"].endswith("Z")
+    assert summary["finish_reasons"] == {"completed": 2} and summary["last_finish_reason"] == "completed"
+    assert summary["output_items"] == {"reasoning": 1, "function_call": 1, "message": 1}
+    assert summary["models"] == ["openrouter/x"]
+
+
+def test_inference_summary_of_empty_log_keeps_missing_values_missing(tmp_path):
+    from agent_evaluation.records import inference_summary
+
+    log = tmp_path / "inference.jsonl"
+    log.touch()
+    summary = inference_summary(log)
+    assert summary["calls"] == 0 and summary["response_cost"] == 0
+    for key in ("cached_tokens", "max_prompt_tokens", "model_time_s", "span_s", "last_finish_reason"):
+        assert summary[key] is None
+
+
+def test_grade_writes_run_summary_with_cost_per_resolved_task(tmp_path, monkeypatch):
+    ids = ["--instance", "django__django-21127", "--instance", "django__django-21194"]
+    code, out, _, backend = _grade(tmp_path, monkeypatch, *ids)
+    assert code == 0
+    records = _records(tmp_path)
+    assert all("tool_time_s" in record["inference"] for record in records)
+    assert all(record["notes"]["rules_version"] == 2 for record in records)
+    summary = json.loads((_run_dir(tmp_path) / "summary.json").read_text())
+    totals = summary["totals"]
+    assert totals["tasks"] == 2 and totals["resolved"] == 2 and totals["submitted"] == 2
+    assert totals["calls"] == sum(record["inference"]["calls"] for record in records)
+    assert totals["cost_per_resolved"] == pytest.approx(totals["cost"] / 2)
+    assert [task["instance_id"] for task in summary["tasks"]] == ["django__django-21127", "django__django-21194"]
+    assert summary["tasks"][0]["resolved"] is True
+    assert "per resolved task" in out and "summary.json" in out
+
+
+def test_run_summary_without_resolved_tasks_has_no_cost_per_resolved():
+    from agent_evaluation.records import run_summary
+
+    records = [{"instance_id": "a", "inference": {"calls": 3, "response_cost": 0.5}, "tests": {"status": "not_run", "resolved": None}}]
+    totals = run_summary(records)["totals"]
+    assert totals["cost"] == 0.5 and totals["resolved"] == 0 and totals["tested"] == 0
+    assert totals["cost_per_resolved"] is None
+
+
+def test_tool_time_is_agent_time_outside_model_calls():
+    assert grade.tool_time({"duration_s": 515.0}, {"model_time_s": 462.889}) == 52.111
+    assert grade.tool_time(None, {"model_time_s": 1.0}) is None
+    assert grade.tool_time({"duration_s": 5.0}, {"model_time_s": None}) is None
