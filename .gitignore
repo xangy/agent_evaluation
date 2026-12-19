@@ -11,3 +11,8 @@ wheels/
 
 # Framework working data
 var/
+
+# Local files
+.DS_Store
+.env
+.env.*

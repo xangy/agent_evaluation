@@ -1,0 +1,24 @@
+# Inference gateway image (ADR-0005): LiteLLM proxy plus the evaluation hooks.
+# Built by `grade` with Podman from the gateway/ directory; runs as a microsandbox
+# microVM. It holds no configuration or keys: `grade` writes config.yaml and
+# tokens.json at start and passes provider keys to the process environment only.
+FROM docker.io/library/python:3.12.16-slim-trixie
+
+ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+    LITELLM_LOCAL_MODEL_COST_MAP=True DISABLE_ADMIN_UI=True
+
+COPY requirements.lock /tmp/requirements.lock
+RUN pip install --no-deps --require-hashes -r /tmp/requirements.lock \
+ && pip freeze > /etc/gateway-packages.txt \
+ && rm /tmp/requirements.lock
+
+RUN useradd --create-home --shell /usr/sbin/nologin gateway \
+ && mkdir -p /etc/gateway /opt/gateway /var/lib/gateway/inference \
+ && chown root:gateway /etc/gateway && chmod 0750 /etc/gateway \
+ && chown gateway:gateway /var/lib/gateway /var/lib/gateway/inference
+COPY eval_gateway.py /opt/gateway/eval_gateway.py
+
+USER gateway
+WORKDIR /var/lib/gateway
+RUN litellm --version

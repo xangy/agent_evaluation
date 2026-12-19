@@ -69,14 +69,14 @@ def test_patch_paths_include_both_sides():
 # Agent definitions
 
 
-@pytest.mark.parametrize("name", ["claude-code", "codex"])
+@pytest.mark.parametrize("name", ["claude-code", "codex", "opencode"])
 def test_shipped_agents_load(name):
     agent = load_agent(name, AGENTS)
     assert agent.name == name
     assert agent.version in agent.rendered_install_commands()[0]
 
 
-@pytest.mark.parametrize("name", ["claude-code", "codex"])
+@pytest.mark.parametrize("name", ["claude-code", "codex", "opencode"])
 def test_shipped_agents_inventory_avoids_npm9_long_crash(name):
     # Debian trixie's npm 9.2 crashes in `npm ls --long` on uninstalled optional
     # per-platform packages; --json reports them without failing.
@@ -127,14 +127,15 @@ def _task(**changes):
     return PublicTask(**fields)
 
 
-def test_env_key_depends_on_base_image_cutoff_and_requirements():
+def test_env_key_depends_on_dockerfile_base_image_cutoff_and_requirements():
     from agent_evaluation.images import env_key
 
-    base = env_key(_task(), "r1")
-    assert base == env_key(_task(base_commit="b" * 40), "r1")  # commit alone does not matter
-    assert base != env_key(_task(), "r2")
-    assert base != env_key(_task(requirements_cutoff="2026-01-01T00:00:00Z"), "r1")
-    assert base != env_key(_task(base_image="python:3.13.1-slim-trixie"), "r1")
+    base = env_key(_task(), "r1", "d1")
+    assert base == env_key(_task(base_commit="b" * 40), "r1", "d1")  # commit alone does not matter
+    assert base != env_key(_task(), "r2", "d1")
+    assert base != env_key(_task(), "r1", "d2")
+    assert base != env_key(_task(requirements_cutoff="2026-01-01T00:00:00Z"), "r1", "d1")
+    assert base != env_key(_task(base_image="python:3.13.1-slim-trixie"), "r1", "d1")
 
 
 def test_execution_sandbox_dockerfile():
@@ -181,14 +182,36 @@ class FakeRunner:
         return [c for c in self.calls if c[: len(prefix)] == list(prefix)]
 
 
+CHECK_OK = '{"check": "list models with attempt token", "ok": true}\n'
+
+
+SUBMISSION = b"""diff --git a/django/utils/text.py b/django/utils/text.py
+--- a/django/utils/text.py
++++ b/django/utils/text.py
+@@ -1,2 +1,2 @@
+ import re
+-old = 1
++new = 2
+"""
+
+
 class FakeBackend:
-    def __init__(self, images=(), exit_code=0, copy_error=None):
+    def __init__(self, images=(), exit_code=0, copy_error=None, check_exit=0, submission=SUBMISSION, agent_exit=0):
         from agent_evaluation.sandbox import ExecResult
 
         self.images = set(images)
         self.result = ExecResult(exit_code, "", "provision failed")
+        self.check = ExecResult(check_exit, CHECK_OK if check_exit == 0 else '{"check": "x", "ok": false}\n', "")
         self.copy_error = copy_error
         self.calls = []
+        self.networks = {}
+        self.files = {}
+        self.check_envs = []
+        self.started = False
+        self.submission = submission  # bytes, None (missing), or "symlink"
+        self.agent_exit = agent_exit
+        self.agent_runs = []
+        self.written = {}
 
     async def image_exists(self, tag):
         return tag in self.images
@@ -197,8 +220,9 @@ class FakeBackend:
         self.calls.append(("load", tag))
         self.images.add(tag)
 
-    async def create(self, name, image, *, cpus, memory_gib, max_duration):
+    async def create(self, name, image, *, cpus, memory_gib, max_duration, network):
         self.calls.append(("create", name, image))
+        self.networks[name] = network
         return name
 
     async def copy_in(self, sandbox, host_path, guest_path):
@@ -206,9 +230,63 @@ class FakeBackend:
         if self.copy_error:
             raise self.copy_error
 
-    async def exec(self, sandbox, argv, *, user, cwd, timeout):
+    async def copy_out(self, sandbox, guest_path, host_path):
+        self.calls.append(("copy_out", sandbox, guest_path))
+        Path(host_path).parent.mkdir(parents=True, exist_ok=True)
+        if guest_path == "/root/submission.snapshot":
+            Path(host_path).write_bytes(self.submission)
+        else:
+            Path(host_path).write_text('{"status": "success", "prompt_tokens": 7, "completion_tokens": 3}\n')
+        return True
+
+    async def write_file(self, sandbox, guest_path, data):
+        self.calls.append(("write", sandbox, guest_path))
+        self.files.setdefault(guest_path, []).append(data.decode())
+
+    async def exec(self, sandbox, argv, *, user, cwd, timeout, env=None, stdin=None):
+        from agent_evaluation.sandbox import ExecResult
+
         self.calls.append(("exec", sandbox, user, cwd))
+        script = argv[2] if argv[:2] == ["sh", "-c"] else ""
+        if sandbox == "inference-gateway":
+            if argv[0] == "python3":
+                self.egress_envs = getattr(self, "egress_envs", []) + [dict(env)]
+                return ExecResult(0, '{"check": "reach model server", "ok": true, "host": "openrouter.ai"}\n', "")
+            return ExecResult(0, "", "")
+        if argv[0] == "python3":
+            self.check_envs.append(dict(env))
+            return self.check
+        if script == "kill -KILL -1":
+            return ExecResult(0, "", "")
+        if "cat > " in script:
+            self.written[script.rsplit(" ", 1)[1]] = stdin.decode()
+            return ExecResult(0, "", "")
+        if "submission.snapshot" in script:
+            if self.submission is None:
+                return ExecResult(0, "missing\n", "")
+            if self.submission == "symlink":
+                return ExecResult(0, "symlink\n", "")
+            return ExecResult(0, f"file {len(self.submission)}\n", "")
         return self.result
+
+    async def stream(self, sandbox, argv, *, user, cwd, timeout, on_stdout, on_stderr, env=None, stdin=None):
+        from agent_evaluation.sandbox import StreamResult
+
+        self.calls.append(("stream", sandbox, user, cwd))
+        self.agent_runs.append(
+            {"argv": list(argv), "env": dict(env), "stdin": stdin, "user": user, "cwd": cwd, "timeout": timeout}
+        )
+        on_stdout(b'{"type": "turn.')
+        on_stdout(b'completed"}\n')
+        on_stderr(b"retrying after 529\nagent log\n")
+        if self.agent_exit is None:
+            return StreamResult(None, True, f"deadline of {timeout:g}s passed")
+        return StreamResult(self.agent_exit, False)
+
+    async def start(self, sandbox, argv, *, user, cwd, env=None):
+        self.calls.append(("start", sandbox, user, tuple(argv)))
+        self.start_env = dict(env)
+        self.started = True
 
     async def destroy(self, sandbox):
         self.calls.append(("destroy", sandbox))
@@ -226,36 +304,50 @@ def fake_fetch(requirements=lambda url: b"Django test requirements\n"):
     return fetch
 
 
-def _grade(tmp_path, monkeypatch, *args, runner=None, backend=None, fetch=None):
+def _grade(tmp_path, monkeypatch, *args, runner=None, backend=None, fetch=None, environ=None, port_busy=False):
     monkeypatch.chdir(ROOT)
     out = io.StringIO()
     runner = runner or FakeRunner()
     backend = backend or FakeBackend()
+
+    def http_get(url, timeout):  # LiteLLM answers once the gateway process is started
+        return 200 if backend.started or port_busy else 0
+
     code = grade.main(
         ["agents/codex.toml", "--var", str(tmp_path / "var"), *args],
         out=out,
         runner=runner,
         backend=backend,
         fetch=fetch or fake_fetch(),
+        environ=environ if environ is not None else {"OPENROUTER_API_KEY": "sk-or-test"},
+        http_get=http_get,
     )
     return code, out.getvalue(), runner, backend
+
+
+def exec_creates(backend):
+    return [c for c in backend.ops("create") if c[1].startswith("exec-")]
 
 
 def test_grade_builds_once_and_cleans_up_every_sandbox(tmp_path, monkeypatch):
     code, out, runner, backend = _grade(tmp_path, monkeypatch)
     assert code == 0
     assert "images   1 environment, 1 execution-sandbox" in out
-    assert len(runner.commands("podman", "build")) == 2
-    assert len(runner.commands("podman", "save")) == 1
-    assert len(backend.ops("load")) == 1
-    assert len(backend.ops("create")) == len(backend.ops("destroy")) == 21
+    assert len(runner.commands("podman", "build")) == 3  # environment, execution sandbox, gateway
+    assert len(runner.commands("podman", "save")) == 2
+    assert len(backend.ops("load")) == 2
+    assert len(exec_creates(backend)) == 21
+    assert len(backend.ops("create")) == len(backend.ops("destroy")) == 22  # and the gateway
     assert out.count(" created for ") == out.count(" deleted") == 21
-    first = backend.calls[1:5]
-    name = first[0][1]
-    assert [c[0] for c in first] == ["create", "copy", "exec", "destroy"]
-    assert first[0][2].startswith("localhost/execution-sandbox:") and first[0][2].endswith("-codex-0.179.0")
-    assert first[1][3] == "/tmp/source.tar.gz"
-    assert first[2] == ("exec", name, "bench", "/workspace")
+    assert backend.calls[-1] == ("destroy", "inference-gateway")
+    task = [c for c in backend.calls if c[0] != "load" and c[1] != "inference-gateway"]
+    assert ("exec", "inference-gateway", "root", "/") in backend.calls  # chown/chmod of config and tokens
+    name = task[0][1]
+    assert [c[0] for c in task[:3]] == ["create", "copy", "exec"]
+    assert task[task.index(("destroy", name)) - 1] == ("copy_out", name, "/root/submission.snapshot")
+    assert task[0][2].startswith("localhost/execution-sandbox:") and "-codex-0.179.0-" in task[0][2]
+    assert task[1][3] == "/tmp/source.tar.gz"
+    assert task[2] == ("exec", name, "bench", "/workspace")
     dockerfiles = list((tmp_path / "var" / "builds").glob("*/Dockerfile"))
     assert len(dockerfiles) == 1 and "@openai/codex@0.179.0" in dockerfiles[0].read_text()
 
@@ -266,7 +358,7 @@ def test_grade_separates_environments_by_requirements(tmp_path, monkeypatch):
     code, out, runner, _ = _grade(tmp_path, monkeypatch, *ids, fetch=fake_fetch(by_commit))
     assert code == 0
     assert "images   2 environment, 2 execution-sandbox" in out
-    assert len(runner.commands("podman", "build")) == 4
+    assert len(runner.commands("podman", "build")) == 5  # 2 environments, 2 sandboxes, 1 gateway
 
 
 def test_grade_skips_existing_images(tmp_path, monkeypatch):
@@ -276,23 +368,30 @@ def test_grade_skips_existing_images(tmp_path, monkeypatch):
     instance = load_dataset(DATASET).get("django__django-21127")
     import hashlib
 
-    key = env_key(instance.public_task(), hashlib.sha256(b"Django test requirements\n").hexdigest())
-    runner = FakeRunner(existing={env_tag(key), execution_sandbox_tag(key, agent)})
-    backend = FakeBackend(images={execution_sandbox_tag(key, agent)})
+    key = env_key(
+        instance.public_task(),
+        hashlib.sha256(b"Django test requirements\n").hexdigest(),
+        hashlib.sha256((ROOT / "benchmarks" / "Dockerfile").read_bytes()).hexdigest(),
+    )
+    from agent_evaluation.gateway import gateway_tag
+
+    images = {execution_sandbox_tag(key, agent), gateway_tag()}
+    runner = FakeRunner(existing={env_tag(key), *images})
+    backend = FakeBackend(images=images)
     code, out, runner, backend = _grade(
         tmp_path, monkeypatch, "--instance", "django__django-21127", runner=runner, backend=backend
     )
     assert code == 0
     assert not runner.commands("podman", "build") and not runner.commands("podman", "save")
     assert not backend.ops("load")
-    assert len(backend.ops("create")) == 1
+    assert len(exec_creates(backend)) == 1
 
 
 def test_grade_destroys_sandbox_when_provisioning_fails(tmp_path, monkeypatch):
     backend = FakeBackend(exit_code=2)
     code, out, _, backend = _grade(tmp_path, monkeypatch, "--instance", "django__django-21127", backend=backend)
     assert code == 1
-    assert len(backend.ops("destroy")) == 1
+    assert len(backend.ops("destroy")) == 2  # the task's microVM and the gateway
     assert "provisioning exec-django-django-21127-codex-0-179-0 exited 2" in out
     assert "1 of 1 tasks failed: django__django-21127" in out
 
@@ -304,7 +403,7 @@ def test_grade_destroys_sandbox_when_copy_raises(tmp_path, monkeypatch):
     ids = ["--instance", "django__django-21127", "--instance", "django__django-21194"]
     code, out, _, backend = _grade(tmp_path, monkeypatch, *ids, backend=backend)
     assert code == 1
-    assert len(backend.ops("create")) == len(backend.ops("destroy")) == 2  # continues with the next task
+    assert len(backend.ops("create")) == len(backend.ops("destroy")) == 3  # continues with the next task
 
 
 def test_grade_rejects_tampered_source_archive(tmp_path, monkeypatch):
@@ -316,7 +415,7 @@ def test_grade_rejects_tampered_source_archive(tmp_path, monkeypatch):
     code, out, _, backend = _grade(tmp_path, monkeypatch, "--instance", instance.instance_id)
     assert code == 1
     assert "does not match the record" in out
-    assert not backend.ops("create")
+    assert not exec_creates(backend)
 
 
 def test_grade_records_source_sha256_on_first_download(tmp_path, monkeypatch):
@@ -337,7 +436,9 @@ def test_grade_dry_run_executes_nothing(tmp_path, monkeypatch):
     text = out.getvalue()
     assert "$ podman build --file benchmarks/Dockerfile" in text
     assert "Sandbox.create('exec-django-django-21127-claude-code-2-1-352'" in text
-    assert "network=none" in text
+    assert "network=egress host:4000, max_duration" in text  # the agent reaches only the gateway
+    assert "Sandbox.create('inference-gateway'" in text
+    assert "<" in text and "-byte script>" in text
     assert not (tmp_path / "var" / "sources").exists()
     assert not (tmp_path / "var" / "builds").exists()
 
@@ -362,3 +463,524 @@ def test_grade_rejects_bad_inputs(monkeypatch, capsys):
     assert grade.main(["agents/codex.toml", "--version", "latest"], out=io.StringIO()) == 2
     assert grade.main(["agents/codex.toml", "--instance", "nope"], out=io.StringIO()) == 2
     assert "error:" in capsys.readouterr().err
+
+
+# Inference gateway (ADR-0005)
+
+GATEWAY_TOML = ROOT / "gateway" / "gateway.toml"
+
+
+def _gateway_config(tmp_path, body):
+    from agent_evaluation.gateway import load_gateway_config
+
+    path = tmp_path / "gateway.toml"
+    path.write_text(body)
+    return load_gateway_config(path)
+
+
+HOSTED = """
+schema_version = 1
+port = 4000
+default_model = "claude"
+
+[[models]]
+name = "claude"
+litellm_model = "anthropic/claude-sonnet-5-5"
+api_base = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[[models]]
+name = "local"
+litellm_model = "ollama_chat/qwen3-coder:30b"
+api_base = "http://host.microsandbox.internal:11434"
+"""
+
+
+def test_shipped_gateway_config_uses_openrouter_by_default():
+    from agent_evaluation.gateway import load_gateway_config
+
+    config = load_gateway_config(GATEWAY_TOML)
+    assert config.default_model == "deepseek-v4-flash"
+    assert [m.name for m in config.models] == ["deepseek-v4-flash", "glm-5.3-free", "local-coder"]
+    assert config.model("deepseek-v4-flash").litellm_model == "openrouter/deepseek/deepseek-v4-flash-0731"
+    assert config.required_env() == ("OPENROUTER_API_KEY",)
+    network = config.gateway_network()
+    assert network.describe() == (
+        "egress openrouter.ai:443, 192.168.1.37:11434; dns; domains checked by sni; published 127.0.0.1:4000"
+    )
+    assert config.agent_network().describe() == "egress host:4000"
+    assert config.guest_url() == "http://host.microsandbox.internal:4000"
+
+
+def test_gateway_network_and_config_for_hosted_models(tmp_path):
+    from agent_evaluation.sandbox import Egress
+
+    config = _gateway_config(tmp_path, HOSTED)
+    network = config.gateway_network()
+    assert network.egress == (Egress("domain", 443, "api.anthropic.com"), Egress("host", 11434))
+    assert network.dns and network.published == (4000,)
+    assert not network.strict_hostnames
+    assert not config.agent_network().dns
+    assert config.agent_network().strict_hostnames
+    litellm = config.litellm_config()
+    assert litellm["model_list"][0]["litellm_params"]["api_key"] == "os.environ/ANTHROPIC_API_KEY"
+    assert litellm["general_settings"]["custom_auth"] == "eval_gateway.user_api_key_auth"
+    assert config.required_env() == ("ANTHROPIC_API_KEY",)
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (('api_base = "https://api.anthropic.com"', 'api_base = "http://api.anthropic.com"'), "plain http"),
+        (('api_base = "https://api.anthropic.com"', 'api_base = "http://8.8.8.8"'), "plain http"),
+        (('default_model = "claude"', 'default_model = "nope"'), "is not in"),
+        (('name = "local"', 'name = "claude"'), "duplicate"),
+        (('api_key_env = "ANTHROPIC_API_KEY"', 'api_key_env = "sk-ant-123"'), "environment variable name"),
+        (("port = 4000", "port = 80"), "port must be"),
+    ],
+)
+def test_gateway_config_rejects(tmp_path, change, message):
+    from agent_evaluation.gateway import GatewayError
+
+    with pytest.raises(GatewayError, match=message):
+        _gateway_config(tmp_path, HOSTED.replace(*change))
+
+
+def test_provider_keys_come_from_the_shell(tmp_path):
+    from agent_evaluation.gateway import GatewayError, provider_env
+
+    config = _gateway_config(tmp_path, HOSTED)
+    with pytest.raises(GatewayError, match="set ANTHROPIC_API_KEY"):
+        provider_env(config, {})
+    assert provider_env(config, {"ANTHROPIC_API_KEY": "k", "OTHER": "x"}) == {"ANTHROPIC_API_KEY": "k"}
+
+
+def test_gateway_tag_follows_image_inputs(tmp_path):
+    import shutil
+
+    from agent_evaluation.gateway import gateway_tag
+
+    copy = tmp_path / "gateway"
+    shutil.copytree(ROOT / "gateway", copy)
+    before = gateway_tag(copy)
+    assert before.startswith("localhost/inference-gateway:litellm-1.113.2-")
+    (copy / "eval_gateway.py").write_text((copy / "eval_gateway.py").read_text() + "\n# changed\n")
+    assert gateway_tag(copy) != before
+
+
+def test_grade_gives_each_attempt_its_own_token_and_revokes_it(tmp_path, monkeypatch):
+    ids = ["--instance", "django__django-21127", "--instance", "django__django-21194"]
+    code, out, _, backend = _grade(tmp_path, monkeypatch, *ids)
+    assert code == 0
+    # The gateway: only Ollama on the host, port published; LiteLLM runs as `gateway` with the hook path.
+    assert backend.networks["inference-gateway"].describe() == (
+        (
+        "egress openrouter.ai:443, 192.168.1.37:11434; dns; domains checked by sni; published 127.0.0.1:4000"
+    )
+    )
+    assert backend.start_env["OPENROUTER_API_KEY"] == "sk-or-test"
+    start = backend.ops("start")[0]
+    assert start[2] == "gateway" and start[3][:3] == ("litellm", "--config", "/etc/gateway/config.yaml")
+    assert backend.start_env["PYTHONPATH"] == "/opt/gateway"
+    # Each agent microVM reaches only the gateway, with its own token.
+    tokens = [env["GW_TOKEN"] for env in backend.check_envs]
+    assert len(set(tokens)) == 2
+    for env in backend.check_envs:
+        assert env["GW_URL"] == "http://host.microsandbox.internal:4000"
+        assert env["GW_MODEL"] == "deepseek-v4-flash" and env["GW_API"] == "openai-responses"
+        assert {"192.168.1.37:11434", "openrouter.ai:443"} <= set(env["GW_BLOCKED"].split(","))
+    for name, network in backend.networks.items():
+        if name.startswith("exec-"):
+            assert network.describe() == "egress host:4000"
+    # tokens.json holds only digests, and is empty once every attempt has ended.
+    documents = backend.files["/etc/gateway/tokens.json"]
+    assert all(token not in document for token in tokens for document in documents)
+    assert json.loads(documents[-1]) == {"tokens": {}}
+    assert len(documents) == 1 + 2 * 2  # empty at start, then issue and revoke per attempt
+    logs = list((tmp_path / "var" / "runs").glob("*/*/inference.jsonl"))
+    assert len(logs) == 2 and "inference log" in out
+
+
+def test_grade_fails_task_when_gateway_check_fails(tmp_path, monkeypatch):
+    backend = FakeBackend(check_exit=1)
+    code, out, _, backend = _grade(tmp_path, monkeypatch, "--instance", "django__django-21127", backend=backend)
+    assert code == 1
+    assert "FAIL x" in out and "gateway check failed" in out
+    assert len(backend.ops("destroy")) == 2
+    assert json.loads(backend.files["/etc/gateway/tokens.json"][-1]) == {"tokens": {}}
+
+
+def test_grade_smoke_and_model_options(tmp_path, monkeypatch):
+    args = ["--instance", "django__django-21127", "--smoke", "--model", "local-coder"]  # any configured model
+    code, _, _, backend = _grade(tmp_path, monkeypatch, *args)
+    assert code == 0 and backend.check_envs[0]["GW_SMOKE"] == "1"
+    code, _, _, _ = _grade(tmp_path, monkeypatch, "--model", "unknown")
+    assert code == 2
+
+
+def test_grade_refuses_busy_gateway_port(tmp_path, monkeypatch, capsys):
+    code, _, _, backend = _grade(tmp_path, monkeypatch, "--instance", "django__django-21127", port_busy=True)
+    assert code == 2
+    assert "already listens on http://127.0.0.1:4000" in capsys.readouterr().err
+    assert not backend.ops("create")
+
+
+def test_grade_requires_provider_keys(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "gateway"
+    import shutil
+
+    shutil.copytree(ROOT / "gateway", path)
+    (path / "gateway.toml").write_text(HOSTED)
+    code, _, _, backend = _grade(tmp_path, monkeypatch, "--gateway", str(path / "gateway.toml"))
+    assert code == 2
+    assert "set ANTHROPIC_API_KEY" in capsys.readouterr().err
+    assert not backend.calls
+
+
+def test_microsandbox_network_is_deny_by_default():
+    pytest.importorskip("microsandbox")
+    from agent_evaluation.gateway import load_gateway_config
+    from agent_evaluation.sandbox import NO_NETWORK, MicrosandboxBackend
+
+    backend = MicrosandboxBackend()
+    config = load_gateway_config(GATEWAY_TOML)
+    agent = backend.network(config.agent_network())._to_dict()
+    policy = agent["custom_policy"]
+    assert policy["default_egress"] == policy["default_ingress"] == "deny"
+    assert policy["rules"] == [
+        {"action": "allow", "direction": "egress", "destination_kind": "group", "destination": "host",
+         "protocol": "tcp", "port": "4000"}
+    ]
+    assert "ports" not in agent or not agent["ports"]
+    assert backend.network(config.agent_network()).strict
+    assert not backend.network(config.gateway_network()).strict
+    gateway = backend.network(config.gateway_network())._to_dict()
+    assert gateway["ports"] == [{"host_port": 4000, "guest_port": 4000, "bind": "127.0.0.1", "protocol": "tcp"}]
+    assert {"action": "allow", "direction": "ingress", "protocol": "tcp", "port": "4000"} in (
+        gateway["custom_policy"]["rules"]
+    )
+    assert backend.network(NO_NETWORK)._to_dict()["custom_policy"]["default_egress"] == "deny"
+
+
+def test_lan_model_source_is_an_ip_rule(tmp_path):
+    from agent_evaluation.sandbox import Egress
+
+    config = _gateway_config(tmp_path, HOSTED.replace('"http://host.microsandbox.internal:11434"', '"http://192.168.1.37:11434"'))
+    assert Egress("ip", 11434, "192.168.1.37") in config.gateway_network().egress
+
+
+def test_microsandbox_ip_rule():
+    pytest.importorskip("microsandbox")
+    from agent_evaluation.sandbox import Egress, MicrosandboxBackend, NetworkSpec
+
+    rules = MicrosandboxBackend().network(NetworkSpec(egress=(Egress("ip", 11434, "192.168.1.37"),)))._to_dict()
+    assert rules["custom_policy"]["rules"] == [
+        {"action": "allow", "direction": "egress", "destination_kind": "ip", "destination": "192.168.1.37",
+         "protocol": "tcp", "port": "11434"}
+    ]
+
+
+def test_editing_benchmark_dockerfile_changes_image_tags(tmp_path, monkeypatch):
+    monkeypatch.chdir(ROOT)
+    agent = load_agent("codex", AGENTS)
+    rows = load_dataset(DATASET).instances[:1]
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_bytes((ROOT / "benchmarks" / "Dockerfile").read_bytes())
+    before = grade.resolve_environments(rows, agent, tmp_path / "var", fake_fetch(), dockerfile)
+    dockerfile.write_text(dockerfile.read_text() + "RUN true\n")
+    after = grade.resolve_environments(rows, agent, tmp_path / "var", fake_fetch(), dockerfile)
+    (old,), (new,) = before.values(), after.values()
+    assert old.env_tag != new.env_tag and old.sandbox_tag != new.sandbox_tag
+
+
+def test_agent_definition_changes_change_the_sandbox_tag(tmp_path):
+    import dataclasses
+    import shutil
+
+    from agent_evaluation.images import execution_sandbox_tag
+
+    agent = load_agent("codex", AGENTS)
+    tag = execution_sandbox_tag("k", agent)
+    assert tag.startswith("localhost/execution-sandbox:k-codex-0.179.0-")
+    assert execution_sandbox_tag("k", agent.with_version("0.180.0")) != tag
+    changed = dataclasses.replace(agent, apt_packages=(*agent.apt_packages, "ripgrep"))
+    assert execution_sandbox_tag("k", changed) != tag
+    copy = tmp_path / "elsewhere.toml"  # the same definition at another path keeps the tag
+    shutil.copy(AGENTS / "codex.toml", copy)
+    assert execution_sandbox_tag("k", load_agent(str(copy), AGENTS)) == tag
+
+
+def test_provisioning_packs_in_the_foreground_only():
+    script = grade.provision_script("a" * 40)
+    commit, gc = script.index(" commit -qm "), script.index("git gc -q")
+    assert "-c gc.auto=0 -c maintenance.auto=false" in script[:commit] and commit < gc
+
+
+# The agent run, collection, sanitizing and records
+
+
+def _run_dir(tmp_path):
+    (run,) = (tmp_path / "var" / "runs").iterdir()
+    return run
+
+
+def _records(tmp_path):
+    return [json.loads(line) for line in (_run_dir(tmp_path) / "attempts.jsonl").read_text().splitlines()]
+
+
+def test_grade_runs_agent_and_records_both_patches(tmp_path, monkeypatch):
+    instance = load_dataset(DATASET).get("django__django-21127")
+    code, out, _, backend = _grade(tmp_path, monkeypatch, "--instance", instance.instance_id)
+    assert code == 0
+    (run,) = backend.agent_runs
+    # The agent gets the public problem statement and the submission rules, and nothing hidden.
+    prompt = run["stdin"].decode()
+    assert instance.problem_statement.strip() in prompt
+    assert "/workspace/submission.patch" in prompt and "django/**/*.py" in prompt
+    for hidden in (instance.patch, instance.test_patch, *instance.fail_to_pass, instance.pr_url):
+        assert hidden not in prompt
+    assert run["user"] == "bench" and run["cwd"] == "/workspace"
+    assert run["argv"][:4] == ["codex", "exec", "--model", "deepseek-v4-flash"]
+    assert run["env"]["EVAL_GATEWAY_TOKEN"] == backend.check_envs[0]["GW_TOKEN"]
+    assert 'base_url = "http://host.microsandbox.internal:4000/v1"' in backend.written["/home/bench/.codex/config.toml"]
+
+    run_dir = _run_dir(tmp_path)
+    metadata = json.loads((run_dir / "run.json").read_text())
+    assert metadata["agent"]["version"] == "0.179.0" and metadata["model"] == "deepseek-v4-flash"
+    assert metadata["dataset"]["instances"] == [instance.instance_id]
+    (record,) = _records(tmp_path)
+    assert record["instance_id"] == instance.instance_id and record["run_id"] == run_dir.name
+    assert record["gateway_check"] == "passed" and record["agent_run"]["exit_code"] == 0
+    assert record["submission"]["status"] == "file"
+    assert record["submission"]["patch"] == SUBMISSION.decode()
+    assert record["evaluation"]["classification"] == "compliant"
+    assert record["evaluation"]["patch"].startswith("diff --git a/django/utils/text.py")
+    assert record["inference"]["calls"] == 1 and record["inference"]["prompt_tokens"] == 7
+    task_dir = run_dir / instance.instance_id
+    assert (task_dir / "submission.patch").read_bytes() == SUBMISSION
+    assert (task_dir / "evaluation.patch").read_text() == record["evaluation"]["patch"]
+    assert (task_dir / "agent.stdout").read_text() == '{"type": "turn.completed"}\n'
+    assert "submission file" in out and "evaluation compliant (1 of 1 files kept)" in out
+
+
+def test_grade_drops_out_of_scope_changes(tmp_path, monkeypatch):
+    extra = b"""diff --git a/tests/utils_tests/test_text.py b/tests/utils_tests/test_text.py
+--- a/tests/utils_tests/test_text.py
++++ b/tests/utils_tests/test_text.py
+@@ -1 +1 @@
+-a
++b
+"""
+    backend = FakeBackend(submission=SUBMISSION + extra)
+    code, _, _, _ = _grade(tmp_path, monkeypatch, "--instance", "django__django-21127", backend=backend)
+    (record,) = _records(tmp_path)
+    assert code == 0 and record["evaluation"]["classification"] == "partially_compliant"
+    files = {f["path"]: f for f in record["evaluation"]["files"]}
+    assert files["tests/utils_tests/test_text.py"]["kept"] is False
+    assert "tests/utils_tests" not in record["evaluation"]["patch"]
+
+
+@pytest.mark.parametrize("submission, status, classification", [(None, "missing", "missing"), ("symlink", "symlink", "missing")])
+def test_grade_records_attempts_without_a_usable_submission(tmp_path, monkeypatch, submission, status, classification):
+    backend = FakeBackend(submission=submission)
+    code, _, _, backend = _grade(tmp_path, monkeypatch, "--instance", "django__django-21127", backend=backend)
+    (record,) = _records(tmp_path)
+    assert code == 0  # the agent not submitting is a result, not a failure of grade
+    assert record["submission"] == {"status": status}
+    assert record["evaluation"]["classification"] == classification
+    assert not (_run_dir(tmp_path) / "django__django-21127" / "submission.patch").exists()
+    assert not [c for c in backend.calls if c[0] == "copy_out" and c[2] == "/root/submission.snapshot"]
+
+
+def test_grade_does_not_copy_oversized_submissions(tmp_path, monkeypatch):
+    backend = FakeBackend(submission=b"x" * (1024 * 1024 + 1))
+    code, _, _, backend = _grade(tmp_path, monkeypatch, "--instance", "django__django-21127", backend=backend)
+    (record,) = _records(tmp_path)
+    assert record["submission"]["status"] == "oversized" and record["evaluation"]["classification"] == "oversized"
+    assert not [c for c in backend.calls if c[0] == "copy_out" and c[2] == "/root/submission.snapshot"]
+
+
+def test_grade_records_failed_attempts_too(tmp_path, monkeypatch):
+    backend = FakeBackend(exit_code=2)
+    code, _, _, _ = _grade(tmp_path, monkeypatch, "--instance", "django__django-21127", backend=backend)
+    (record,) = _records(tmp_path)
+    assert code == 1 and "provisioning" in record["error"] and "submission" not in record
+
+
+def test_grade_check_only_does_not_run_the_agent(tmp_path, monkeypatch):
+    code, _, _, backend = _grade(tmp_path, monkeypatch, "--instance", "django__django-21127", "--check-only")
+    assert code == 0 and not backend.agent_runs
+    assert not (tmp_path / "var" / "runs").exists()
+
+
+def test_grade_claude_code_gets_the_prompt_and_gateway_env(tmp_path, monkeypatch):
+    monkeypatch.chdir(ROOT)
+    backend = FakeBackend()
+    args = ["agents/claude-code.toml", "--instance", "django__django-21127", "--var", str(tmp_path / "var")]
+    code = grade.main(args, out=io.StringIO(), runner=FakeRunner(), backend=backend, fetch=fake_fetch(),
+                      environ={"OPENROUTER_API_KEY": "sk-or-test"},
+                      http_get=lambda url, t: 200 if backend.started else 0)
+    assert code == 0
+    (run,) = backend.agent_runs
+    assert run["argv"][0] == "claude" and run["stdin"]
+    assert run["env"]["ANTHROPIC_BASE_URL"] == "http://host.microsandbox.internal:4000"
+    assert run["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "deepseek-v4-flash"
+    assert run["env"]["HOME"] == "/home/bench"
+
+
+def test_agents_turn_off_provider_side_web_tools():
+    import tomllib
+
+    codex = load_agent("codex", AGENTS).rendered_files("http://g", "t", "m")["~/.codex/config.toml"]
+    assert tomllib.loads(codex)["web_search"] == "disabled"
+    claude = load_agent("claude-code", AGENTS).rendered_files("http://g", "t", "m")["~/.claude/settings.json"]
+    assert json.loads(claude)["permissions"]["deny"] == ["WebSearch", "WebFetch"]
+
+
+def test_timed_out_agent_keeps_its_output_and_submission(tmp_path, monkeypatch):
+    backend = FakeBackend(agent_exit=None)
+    code, out, _, backend = _grade(
+        tmp_path, monkeypatch, "--instance", "django__django-21127", "--agent-timeout", "900", backend=backend
+    )
+    (record,) = _records(tmp_path)
+    assert code == 0 and backend.agent_runs[0]["timeout"] == 900
+    run = record["agent_run"]
+    assert run["timed_out"] and run["exit_code"] is None and "deadline of 900s" in run["error"]
+    task_dir = _run_dir(tmp_path) / "django__django-21127"
+    assert (task_dir / "agent.stdout").read_bytes() == b'{"type": "turn.completed"}\n'
+    assert (task_dir / "agent.stderr").read_text() == "retrying after 529\nagent log\n"
+    assert run["stdout"]["bytes"] == 27 and run["stderr"]["path"].endswith("agent.stderr")
+    assert record["submission"]["status"] == "file"  # collected even after the deadline
+    assert "agent stopped at the deadline" in out
+
+
+def test_output_log_caps_and_tracks_last_line(tmp_path, monkeypatch):
+    from agent_evaluation import attempt
+
+    monkeypatch.setattr(attempt, "MAX_OUTPUT_BYTES", 10)
+    log = attempt.OutputLog(tmp_path / "out")
+    log.write(b"first line\nsec")
+    log.write(b"ond line\n")
+    log.close()
+    assert (tmp_path / "out").read_bytes() == b"first line"
+    assert log.last_line == "second line"
+    assert log.summary()["bytes"] == 23 and log.summary()["truncated_at"] == 10
+
+
+def test_inference_failures_are_grouped_and_printed(tmp_path, monkeypatch):
+    from agent_evaluation.records import inference_summary
+
+    log = tmp_path / "inference.jsonl"
+    calls = [{"status": "success", "prompt_tokens": 5}] + [{"status": "failure", "error": "Insufficient Memory"}] * 3
+    log.write_text("".join(json.dumps(c) + "\n" for c in calls))
+    summary = inference_summary(log)
+    assert summary["calls"] == 4 and summary["failures"] == 3
+    assert summary["errors"] == [{"error": "Insufficient Memory", "count": 3}]
+
+
+def test_microsandbox_stream_stops_at_deadline_and_keeps_output():
+    import asyncio
+
+    pytest.importorskip("microsandbox")
+    from agent_evaluation import sandbox as sandbox_module
+    from agent_evaluation.sandbox import MicrosandboxBackend
+
+    backend = MicrosandboxBackend()
+    kinds = backend.ms.ExecEventType
+
+    class Event:
+        def __init__(self, kind, data=None, code=None):
+            self.event_type, self.data, self.code = kind, data, code
+
+    class Handle:
+        def __init__(self, events, hang):
+            self.events, self.hang, self.signals, self.killed = list(events), hang, [], False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.events:
+                return self.events.pop(0)
+            if self.hang:
+                await asyncio.sleep(3600)
+            raise StopAsyncIteration
+
+        async def signal(self, sig):
+            self.signals.append(sig)
+
+        async def kill(self):
+            self.killed = True
+
+        async def wait(self):
+            return 0, True
+
+    class Guest:
+        def __init__(self, handle):
+            self.handle = handle
+
+        async def exec_stream(self, cmd, args, **kwargs):
+            self.kwargs = kwargs
+            return self.handle
+
+    def run(handle, timeout):
+        out, err = [], []
+        result = asyncio.run(
+            backend.stream(Guest(handle), ["claude"], user="bench", cwd="/workspace", timeout=timeout,
+                           on_stdout=out.append, on_stderr=err.append, stdin=b"task")
+        )
+        return result, b"".join(out), b"".join(err)
+
+    original = sandbox_module.STOP_GRACE
+    sandbox_module.STOP_GRACE = 0.05
+    try:
+        hung = Handle([Event(kinds.STDOUT, b"partial"), Event(kinds.STDERR, b"retrying")], hang=True)
+        result, out, err = run(hung, 0.05)
+        assert result.timed_out and result.exit_code is None
+        assert out == b"partial" and err == b"retrying"
+        assert hung.signals == [15] and hung.killed
+
+        done = Handle([Event(kinds.STDOUT, b"ok"), Event(kinds.EXITED, code=3)], hang=False)
+        result, out, _ = run(done, 5)
+        assert result == sandbox_module.StreamResult(3, False, None) and out == b"ok"
+    finally:
+        sandbox_module.STOP_GRACE = original
+
+
+def test_grade_opencode_gets_the_task_as_an_argument(tmp_path, monkeypatch):
+    monkeypatch.chdir(ROOT)
+    backend = FakeBackend()
+    instance = load_dataset(DATASET).get("django__django-21127")
+    args = ["agents/opencode.toml", "--instance", instance.instance_id, "--var", str(tmp_path / "var")]
+    code = grade.main(args, out=io.StringIO(), runner=FakeRunner(), backend=backend, fetch=fake_fetch(),
+                      environ={"OPENROUTER_API_KEY": "sk-or-test"}, http_get=lambda url, t: 200 if backend.started else 0)
+    assert code == 0
+    (run,) = backend.agent_runs
+    assert run["argv"][:6] == ["opencode", "run", "--model", "gateway/deepseek-v4-flash", "--format", "json"]
+    assert instance.problem_statement.strip() in run["argv"][-1] and run["stdin"] is None
+    assert run["env"]["OPENCODE_DISABLE_FREE_MODELS"] == "1" and run["env"]["EVAL_GATEWAY_TOKEN"]
+    config = json.loads(backend.written["/home/bench/.config/opencode/opencode.json"])
+    assert config["providers"]["gateway"]["settings"] == {
+        "baseURL": "http://host.microsandbox.internal:4000/v1",
+        "apiKey": "{env:EVAL_GATEWAY_TOKEN}",
+    }
+    assert {"action": "websearch", "resource": "*", "effect": "deny"} in config["permissions"]
+    assert backend.check_envs[0]["GW_API"] == "openai-chat"
+
+
+def test_grade_needs_the_openrouter_key(tmp_path, monkeypatch, capsys):
+    code, _, _, backend = _grade(tmp_path, monkeypatch, "--instance", "django__django-21127", environ={})
+    assert code == 2 and "set OPENROUTER_API_KEY" in capsys.readouterr().err and not backend.calls
+    code, _, _, _ = _grade(tmp_path, monkeypatch, "--dry-run", "--instance", "django__django-21127", environ={})
+    assert code == 0  # a dry run needs no key
+
+
+def test_gateway_checks_its_own_egress_at_start(tmp_path, monkeypatch):
+    code, out, _, backend = _grade(tmp_path, monkeypatch, "--instance", "django__django-21127", "--check-only")
+    assert code == 0
+    (env,) = backend.egress_envs
+    assert json.loads(env["EGRESS"]) == [
+        {"host": "openrouter.ai", "port": 443, "tls": True},
+        {"host": "192.168.1.37", "port": 11434, "tls": False},
+    ]
+    assert "gateway    ok   reach model server" in out

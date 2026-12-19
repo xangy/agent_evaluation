@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 1
-PROVIDER_APIS = frozenset({"anthropic-messages", "openai-responses"})
+PROVIDER_APIS = frozenset({"anthropic-messages", "openai-responses", "openai-chat"})
 PROMPT_MODES = frozenset({"stdin", "argument"})
 
 _EXACT_VERSION = re.compile(r"^[0-9]+(\.[0-9]+)*([-+][0-9A-Za-z.-]+)?$")
@@ -18,7 +18,7 @@ _NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _TOKEN = re.compile(r"\{\{|\}\}|\{([A-Za-z_]+)\}|[{}]")
 
 INSTALL_PLACEHOLDERS = frozenset({"version"})
-GATEWAY_PLACEHOLDERS = frozenset({"gateway_url", "attempt_token"})
+GATEWAY_PLACEHOLDERS = frozenset({"gateway_url", "attempt_token", "model"})
 COMMAND_PLACEHOLDERS = frozenset({"model"})
 
 
@@ -77,12 +77,12 @@ class AgentDefinition:
         values = {"version": self.version}
         return tuple(render(cmd, values, INSTALL_PLACEHOLDERS) for cmd in self.install_commands)
 
-    def rendered_gateway_env(self, gateway_url: str, attempt_token: str) -> dict[str, str]:
-        values = {"gateway_url": gateway_url, "attempt_token": attempt_token}
+    def rendered_gateway_env(self, gateway_url: str, attempt_token: str, model: str) -> dict[str, str]:
+        values = {"gateway_url": gateway_url, "attempt_token": attempt_token, "model": model}
         return {k: render(v, values, GATEWAY_PLACEHOLDERS) for k, v in self.gateway_env.items()}
 
-    def rendered_files(self, gateway_url: str, attempt_token: str) -> dict[str, str]:
-        values = {"gateway_url": gateway_url, "attempt_token": attempt_token}
+    def rendered_files(self, gateway_url: str, attempt_token: str, model: str) -> dict[str, str]:
+        values = {"gateway_url": gateway_url, "attempt_token": attempt_token, "model": model}
         return {k: render(v, values, GATEWAY_PLACEHOLDERS) for k, v in self.files.items()}
 
     def rendered_command(self, model: str) -> tuple[str, ...]:
@@ -146,8 +146,8 @@ def parse_agent(data: Mapping[str, Any], path: Path) -> AgentDefinition:
     )
     # Fail at load time on misplaced placeholders, not halfway through an attempt.
     definition.rendered_install_commands()
-    definition.rendered_gateway_env("x", "x")
-    definition.rendered_files("x", "x")
+    definition.rendered_gateway_env("x", "x", "x")
+    definition.rendered_files("x", "x", "x")
     definition.rendered_command("x")
     for value in (definition.verify, *definition.env.values(), *definition.collect):
         render(value, {}, frozenset())

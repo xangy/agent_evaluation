@@ -1,0 +1,195 @@
+"""gateway/eval_gateway.py, the LiteLLM hooks, with stand-ins for fastapi and litellm.
+
+LiteLLM is deliberately not a dependency of this project (it runs only inside the
+gateway microVM), so these tests stub the few names the hooks import.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import importlib.util
+import json
+import sys
+import time
+import types
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class HTTPException(Exception):
+    def __init__(self, status_code, detail=None):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+@dataclass
+class UserAPIKeyAuth:
+    api_key: str | None = None
+    key_alias: str | None = None
+    models: list = field(default_factory=list)
+    metadata: dict = field(default_factory=dict)
+
+
+@pytest.fixture
+def hooks(tmp_path, monkeypatch):
+    fastapi = types.ModuleType("fastapi")
+    fastapi.HTTPException = HTTPException
+    fastapi.Request = object
+    custom_logger = types.ModuleType("litellm.integrations.custom_logger")
+    custom_logger.CustomLogger = type("CustomLogger", (), {})
+    proxy_types = types.ModuleType("litellm.proxy._types")
+    proxy_types.UserAPIKeyAuth = UserAPIKeyAuth
+    for name, module in {
+        "fastapi": fastapi,
+        "litellm": types.ModuleType("litellm"),
+        "litellm.integrations": types.ModuleType("litellm.integrations"),
+        "litellm.integrations.custom_logger": custom_logger,
+        "litellm.proxy": types.ModuleType("litellm.proxy"),
+        "litellm.proxy._types": proxy_types,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setenv("EVAL_GATEWAY_TOKENS", str(tmp_path / "tokens.json"))
+    monkeypatch.setenv("EVAL_GATEWAY_INFERENCE_DIR", str(tmp_path / "inference"))
+    spec = importlib.util.spec_from_file_location("eval_gateway", ROOT / "gateway" / "eval_gateway.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.tmp = tmp_path
+    return module
+
+
+def grant(hooks, token, **changes):
+    entry = {"attempt": "attempt-1", "models": ["qwen3-coder"], "expires_at": time.time() + 60, **changes}
+    path = hooks.tmp / "tokens.json"
+    document = json.loads(path.read_text()) if path.exists() else {"tokens": {}}
+    document["tokens"][hashlib.sha256(token.encode()).hexdigest()] = entry
+    path.write_text(json.dumps(document))
+
+
+def request(path):
+    return types.SimpleNamespace(url=types.SimpleNamespace(path=path))
+
+
+def auth(hooks, path, token):
+    return asyncio.run(hooks.user_api_key_auth(request(path), token))
+
+
+def status(hooks, path, token):
+    with pytest.raises(HTTPException) as caught:
+        auth(hooks, path, token)
+    return caught.value.status_code
+
+
+def test_valid_token_on_inference_route(hooks):
+    grant(hooks, "eval-a")
+    identity = auth(hooks, "/v1/responses", "eval-a")
+    assert identity.key_alias == "attempt-1" and identity.models == ["qwen3-coder"]
+    assert identity.api_key != "eval-a"  # the raw token is not handed on to LiteLLM's logs
+
+
+def test_refuses_unknown_expired_and_revoked_tokens(hooks):
+    assert status(hooks, "/v1/messages", "eval-unknown") == 401
+    grant(hooks, "eval-old", expires_at=time.time() - 1)
+    assert status(hooks, "/v1/messages", "eval-old") == 401
+    grant(hooks, "eval-b")
+    auth(hooks, "/v1/messages", "eval-b")
+    (hooks.tmp / "tokens.json").write_text('{"tokens": {}}')
+    time.sleep(0.01)  # a new mtime
+    assert status(hooks, "/v1/messages", "eval-b") == 401
+
+
+@pytest.mark.parametrize(
+    "route", ["/key/generate", "/model/new", "/anthropic/v1/messages", "/openai/v1/responses", "/config/update", "/ui"]
+)
+def test_refuses_admin_and_passthrough_routes_for_valid_tokens(hooks, route):
+    grant(hooks, "eval-a")
+    assert status(hooks, route, "eval-a") == 403
+
+
+def test_request_limit(hooks):
+    grant(hooks, "eval-a", max_requests=1)
+    identity = auth(hooks, "/v1/messages", "eval-a")
+    asyncio.run(hooks.handler.async_pre_call_hook(identity, None, {"model": "qwen3-coder"}, "anthropic_messages"))
+    assert status(hooks, "/v1/messages", "eval-a") == 429
+
+
+def pre_call(hooks, data):
+    identity = UserAPIKeyAuth(key_alias="attempt-1", models=["qwen3-coder"])
+    return asyncio.run(hooks.handler.async_pre_call_hook(identity, None, data, "responses"))
+
+
+def test_pre_call_enforces_model_grant(hooks):
+    assert pre_call(hooks, {"model": "qwen3-coder"}) == {"model": "qwen3-coder"}
+    with pytest.raises(HTTPException) as caught:
+        pre_call(hooks, {"model": "claude-opus-5-5"})
+    assert caught.value.status_code == 403
+
+
+@pytest.mark.parametrize("tool_type", ["web_search", "web_search_20250305", "web_fetch_20250910", "code_interpreter", "mcp",
+                                       "openrouter:web_search"])
+def test_pre_call_refuses_provider_side_tools(hooks, tool_type):
+    with pytest.raises(HTTPException):
+        pre_call(hooks, {"model": "qwen3-coder", "tools": [{"type": tool_type}]})
+
+
+@pytest.mark.parametrize("field", [
+    {"web_search_options": {"search_context_size": "low"}},
+    {"plugins": [{"id": "web"}]},
+    {"extra_body": {"plugins": [{"id": "web"}]}},
+])
+def test_pre_call_refuses_provider_side_search_fields(hooks, field):
+    with pytest.raises(HTTPException) as caught:
+        pre_call(hooks, {"model": "qwen3-coder", **field})
+    assert caught.value.status_code == 403
+
+
+def test_pre_call_allows_client_side_tools(hooks):
+    tools = [{"name": "Bash", "input_schema": {}}, {"type": "function", "name": "shell"}, {"type": "local_shell"}]
+    pre_call(hooks, {"model": "qwen3-coder", "tools": tools})
+
+
+def test_logs_one_line_per_call_for_its_attempt(hooks):
+    kwargs = {
+        "standard_logging_object": {
+            "metadata": {"user_api_key_alias": "attempt-1"},
+            "model_group": "qwen3-coder",
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "response_cost": 0.0,
+            "messages": [{"role": "user", "content": "source code"}],
+        }
+    }
+    asyncio.run(hooks.handler.async_log_success_event(kwargs, None, 0, 1))
+    asyncio.run(hooks.handler.async_log_failure_event({**kwargs}, None, 0, 1))
+    lines = (hooks.tmp / "inference" / "attempt-1.jsonl").read_text().splitlines()
+    records = [json.loads(line) for line in lines]
+    assert [r["status"] for r in records] == ["success", "failure"]
+    assert records[0]["prompt_tokens"] == 10 and "messages" not in records[0]
+
+
+def test_does_not_log_unbound_or_unsafe_attempts(hooks):
+    for alias in (None, "../escape"):
+        kwargs = {"standard_logging_object": {"metadata": {"user_api_key_alias": alias}}}
+        asyncio.run(hooks.handler.async_log_success_event(kwargs, None, 0, 1))
+    assert not (hooks.tmp / "inference").exists()
+
+
+@pytest.mark.parametrize("response, expected", [
+    ({"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [{}]}}]},
+     {"finish_reason": "tool_calls", "output": ["tool_call"]}),
+    ({"status": "completed", "output": [{"type": "reasoning"}, {"type": "message"}]},
+     {"finish_reason": "completed", "output": ["reasoning", "message"]}),
+    ({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": []},
+     {"finish_reason": "incomplete:max_output_tokens", "output": []}),
+    ({"stop_reason": "end_turn", "content": [{"type": "text"}]}, {"finish_reason": "end_turn", "output": ["text"]}),
+])
+def test_logs_how_each_reply_ended_without_its_content(hooks, response, expected):
+    kwargs = {"standard_logging_object": {"metadata": {"user_api_key_alias": "attempt-2"}}}
+    asyncio.run(hooks.handler.async_log_success_event(kwargs, response, 0, 1))
+    record = json.loads((hooks.tmp / "inference" / "attempt-2.jsonl").read_text().splitlines()[-1])
+    assert {k: record[k] for k in expected} == expected

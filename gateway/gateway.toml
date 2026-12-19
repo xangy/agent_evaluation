@@ -1,0 +1,42 @@
+# Inference gateway configuration, read by `grade` (see gateway/README.md).
+schema_version = 1
+
+# Port the gateway listens on, published on the host's 127.0.0.1. Agent microVMs
+# reach it as http://host.microsandbox.internal:<port>; nothing else.
+port = 4000
+
+# Model used by `grade` when --model is not given. Must be one of [[models]].
+default_model = "deepseek-v4-flash"
+
+# One entry per model name an agent may request. `litellm_model` and `api_base`
+# are LiteLLM's; `api_key_env` names a variable read from the shell that runs
+# `grade`. The gateway microVM may connect only to the api_base hosts listed here
+# (host.microsandbox.internal means this Mac). Plain http is accepted only for
+# this Mac and private (LAN) IP addresses.
+#
+# Every agent (Claude Code, Codex, OpenCode) uses the model chosen with --model;
+# Claude Code's background models are routed to it as well.
+
+# OpenRouter, paid from the account's credits. A dated model id, so the model
+# behind the name cannot change between runs. Supports tool calls; 1M context.
+[[models]]
+name = "deepseek-v4-flash"
+litellm_model = "openrouter/deepseek/deepseek-v4-flash-0731"
+api_base = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+
+# OpenRouter's free tier: 20 requests a minute, 1,000 a day once $10 of credits
+# have been bought (50 otherwise). Free providers may log or train on prompts,
+# depending on the account's privacy settings.
+[[models]]
+name = "glm-5.3-free"
+litellm_model = "openrouter/z-ai/glm-5.3:free"
+api_base = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+
+# Ollama on another computer on the local network (16 GB: too small for agents'
+# context so far; see gateway/README.md).
+[[models]]
+name = "local-coder"
+litellm_model = "ollama_chat/local-coder"
+api_base = "http://192.168.1.37:11434"

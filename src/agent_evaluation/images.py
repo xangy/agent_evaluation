@@ -3,10 +3,13 @@
 Two images per environment key:
 
 - `localhost/django-bench-env:<env-key>`: `benchmarks/Dockerfile`, unchanged.
-- `localhost/execution-sandbox:<env-key>-<agent>-<version>`: the agent on top.
+- `localhost/execution-sandbox:<env-key>-<agent>-<version>-<agent-hash>`: the agent on top.
 
-The environment key covers `base_image`, `requirements_cutoff` and the content of
-`py3.txt`, so tasks that need the same environment share both images.
+The environment key covers the content of `benchmarks/Dockerfile`, `base_image`,
+`requirements_cutoff` and the content of `py3.txt`, so tasks that need the same
+environment share both images, and editing the Dockerfile gives new tags. The
+agent hash covers the generated agent Dockerfile, so changing an agent's packages
+or install commands without changing its version also gives a new tag.
 """
 
 from __future__ import annotations
@@ -26,8 +29,8 @@ GUEST_USER = "bench"  # created by benchmarks/Dockerfile
 GUEST_WORKSPACE = "/workspace"
 
 
-def env_key(task: PublicTask, requirements_sha256: str) -> str:
-    material = f"{task.base_image}\n{task.requirements_cutoff}\n{requirements_sha256}"
+def env_key(task: PublicTask, requirements_sha256: str, dockerfile_sha256: str) -> str:
+    material = f"{dockerfile_sha256}\n{task.base_image}\n{task.requirements_cutoff}\n{requirements_sha256}"
     return hashlib.sha256(material.encode()).hexdigest()[:12]
 
 
@@ -35,8 +38,14 @@ def env_tag(key: str) -> str:
     return f"{ENV_REPOSITORY}:{key}"
 
 
+def agent_layer_hash(key: str, agent: AgentDefinition) -> str:
+    """Hash of the generated agent Dockerfile, without its comments (which name the file path)."""
+    lines = [line for line in render_agent_dockerfile(env_tag(key), agent).splitlines() if not line.startswith("#")]
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()[:12]
+
+
 def execution_sandbox_tag(key: str, agent: AgentDefinition) -> str:
-    return f"{SANDBOX_REPOSITORY}:{key}-{agent.name}-{agent.version}"
+    return f"{SANDBOX_REPOSITORY}:{key}-{agent.name}-{agent.version}-{agent_layer_hash(key, agent)}"
 
 
 def slug(text: str) -> str:
@@ -102,6 +111,12 @@ class ImageBuilder:
             dockerfile.write_text(render_agent_dockerfile(base_tag, agent))
         self.runner.run(
             ["podman", "build", "--file", str(dockerfile), "--tag", tag, str(build_dir)],
+            stream=True,
+        )
+
+    def build_gateway(self, tag: str, gateway_dir: Path) -> None:
+        self.runner.run(
+            ["podman", "build", "--file", str(gateway_dir / "Containerfile"), "--tag", tag, str(gateway_dir)],
             stream=True,
         )
 
