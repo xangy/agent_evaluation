@@ -228,3 +228,23 @@ def test_unusable_analysis_output_is_not_run_not_zero(tmp_path, monkeypatch):
 def test_unusable_submission_has_quality_not_run(tmp_path, monkeypatch):
     code, out, backend, record, _ = _attempt(tmp_path, monkeypatch, submission=None)
     assert record["quality"] == {**record["quality"], "status": "not_run", "reason": "evaluation patch missing"}
+
+
+def test_golden_and_test_patches_are_written_for_review_after_the_evaluation(tmp_path, monkeypatch):
+    code, out, backend, record, task_dir = _attempt(tmp_path, monkeypatch)
+    row = json.loads((ROOT / "tests" / "fixtures" / "dataset.jsonl").read_text().splitlines()[1])
+    assert code == 0 and record["tests"]["status"] == "completed"
+    assert (task_dir / "golden.patch").read_text() == row["patch"]
+    assert (task_dir / "test.patch").read_text() == row["test_patch"]
+    refs = record["references"]
+    assert refs["golden_patch"]["bytes"] == len(row["patch"].encode()) and "patch" not in refs["golden_patch"]
+    assert refs["test_patch"]["path"].endswith("test.patch")
+    # The golden patch never enters a microVM: only test_patch and the evaluation patch are written in.
+    assert row["patch"] not in backend.eval_stdin.values()
+    assert all(row["patch"] not in "".join(texts) for texts in backend.files.values())
+
+
+def test_references_are_written_without_a_usable_submission_too(tmp_path, monkeypatch):
+    code, out, backend, record, task_dir = _attempt(tmp_path, monkeypatch, submission=None)
+    assert record["tests"]["status"] == "not_run"
+    assert (task_dir / "golden.patch").exists() and (task_dir / "test.patch").exists()

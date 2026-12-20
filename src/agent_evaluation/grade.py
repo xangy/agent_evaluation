@@ -18,8 +18,10 @@ Done so far, for each dataset row:
    destroy the microVM;
 9. sanitize the submission patch into the evaluation patch (ADR-0008);
 10. run the hidden tests against the evaluation patch in a fresh, offline
-    evaluation microVM built from the environment image (evaluation.py), and
-    append the attempt to `var/runs/<run-id>/attempts.jsonl` (see records.py).
+    evaluation microVM built from the environment image (evaluation.py);
+11. once the evaluation is complete, write the dataset's golden.patch and test.patch
+    next to the agent's patches for review, and append the attempt to
+    `var/runs/<run-id>/attempts.jsonl` (see records.py).
 
 The gateway is destroyed after the last task.
 """
@@ -555,6 +557,8 @@ async def run_task(run: Run, gateway: Gateway, row: Instance, environment: Envir
     }
     try:
         await attempt_task(run, gateway, row, environment, prefix, record)
+        if "evaluation" in record and run.recorder is not None and not run.dry_run:
+            record["references"] = write_references(row, run.recorder.task_dir(row.instance_id))
     except BaseException as exc:
         record["error"] = f"{type(exc).__name__}: {exc}"
         raise
@@ -751,6 +755,26 @@ def describe_outcome(outcome) -> str:
     if outcome.exit_code is None:
         return f"failed after {took}: {outcome.error}"
     return f"exited {outcome.exit_code} after {took}"
+
+
+REFERENCE_FILES = (("golden.patch", "patch"), ("test.patch", "test_patch"))
+
+
+def write_references(row: Instance, task_dir: Path) -> dict[str, object]:
+    """The dataset's golden patch and test patch, next to the agent's patches, for review.
+
+    Written on the host once the evaluation is complete, after the evaluation microVM is
+    gone: the golden patch never enters a microVM, and the agent's microVM never sees
+    var/. Recorded by size and sha256 only; the content is in the dataset.
+    """
+    references: dict[str, object] = {}
+    for name, field_name in REFERENCE_FILES:
+        data = getattr(row, field_name).encode()
+        path = task_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        references[name.replace(".", "_")] = file_info(path, data)
+    return references
 
 
 def evaluate_submission(row: Instance, collected, task_dir: Path, prefix: str, out: TextIO) -> dict[str, object]:

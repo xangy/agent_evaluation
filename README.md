@@ -46,7 +46,7 @@ For each task, `grade` does the following:
 - It keeps only the agent's `django/**/*.py` changes.
 - It runs the hidden tests on them in a fresh, offline microVM, and measures the code quality and repository conventions of the files it touched.
 
-Each run is recorded in `var/runs/<run-id>/`.
+Each run is recorded in `var/runs/<run-id>/`. Each task's directory holds the agent's `submission.patch`, the `evaluation.patch` that was graded and, once the evaluation is complete, the dataset's `golden.patch` and `test.patch`, so you can compare them by hand. It also holds the agent's output and the test logs.
 
 Prerequisites:
 - Podman with a running machine ([Setup](#setup)). `grade` stops with "podman is required to build images" if it is missing, and asks you to run `podman machine start` if the machine is stopped.
