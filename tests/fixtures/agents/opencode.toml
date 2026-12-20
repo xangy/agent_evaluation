@@ -1,0 +1,68 @@
+# Frozen copy for the test suite; agents/ holds the user-editable examples.
+schema_version = 1
+name = "opencode"
+version = "1.19.6"
+# OpenCode reaches the gateway as a generic OpenAI-compatible provider, which
+# uses the Chat Completions API.
+provider_api = "openai-chat"
+
+[install]
+# The npm package is a wrapper; npm also installs the native linux-arm64 binary
+# from its optional dependencies.
+apt_packages = ["nodejs", "npm", "ca-certificates"]
+commands = [
+  "npm install --global --no-fund --no-audit --no-update-notifier opencode-ai@{version}",
+]
+verify = "opencode --version"
+inventory = "npm ls --global --all --json"
+network = ["deb.debian.org", "registry.npmjs.org"]
+
+[run]
+# Hide OpenCode's own free models (they need opencode.ai, which the microVM cannot reach).
+env = { OPENCODE_DISABLE_FREE_MODELS = "1" }
+gateway_env = { EVAL_GATEWAY_TOKEN = "{attempt_token}" }
+command = [
+  "opencode", "run",
+  "--model", "gateway/{model}",
+  "--format", "json",
+]
+# `opencode run` takes the message as an argument.
+prompt = "argument"
+output = "opencode-json"
+collect = []
+
+# Global config (~/.config/opencode). Literal braces are doubled; {{env:...}} is
+# OpenCode's own substitution, so the token is read from the environment.
+#   providers.gateway  the evaluation gateway, the only provider configured
+#   permissions        allow everything without asking (the microVM is the sandbox),
+#                      except webfetch and websearch: the microVM has no internet,
+#                      and the gateway refuses provider-side tools
+#   update, share      no update checks and no session sharing
+[run.files]
+"~/.config/opencode/opencode.json" = '''
+{{
+  "$schema": "https://opencode.ai/config.json",
+  "update": "disable",
+  "share": "disabled",
+  "model": "gateway/{model}",
+  "providers": {{
+    "gateway": {{
+      "name": "Evaluation gateway",
+      "env": ["EVAL_GATEWAY_TOKEN"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {{
+        "baseURL": "{gateway_url}/v1",
+        "apiKey": "{{env:EVAL_GATEWAY_TOKEN}}"
+      }},
+      "models": {{
+        "{model}": {{ "name": "{model}" }}
+      }}
+    }}
+  }},
+  "permissions": [
+    {{ "action": "*", "resource": "*", "effect": "allow" }},
+    {{ "action": "webfetch", "resource": "*", "effect": "deny" }},
+    {{ "action": "websearch", "resource": "*", "effect": "deny" }}
+  ]
+}}
+'''

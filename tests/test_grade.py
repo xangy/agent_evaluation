@@ -11,8 +11,31 @@ from agent_evaluation.dataset import DatasetError, load_dataset, patch_paths
 from agent_evaluation import grade
 
 ROOT = Path(__file__).resolve().parents[1]
-DATASET = ROOT / "benchmarks" / "dataset.jsonl"
-AGENTS = ROOT / "agents"
+FIXTURES = ROOT / "tests" / "fixtures"
+# The suite uses its own frozen agent and gateway definitions, so editing the
+# examples in agents/ or the models in gateway/gateway.toml never breaks a test.
+AGENTS = FIXTURES / "agents"
+GATEWAY_TOML = FIXTURES / "gateway.toml"
+SHIPPED_AGENTS = sorted((ROOT / "agents").glob("*.toml"))
+MODEL = "test-model"
+# Three real rows, frozen; benchmarks/dataset.jsonl is managed elsewhere and may change.
+DATASET = FIXTURES / "dataset.jsonl"
+ROWS = 3
+
+
+def agent_path(name: str) -> str:
+    return str(AGENTS / f"{name}.toml")
+
+
+def gateway_path(tmp_path: Path) -> str:
+    """The gateway's build files from gateway/, with the test configuration."""
+    import shutil
+
+    target = tmp_path / "gateway-config"
+    if not target.exists():
+        shutil.copytree(ROOT / "gateway", target, ignore=shutil.ignore_patterns("gateway.toml", "__pycache__"))
+        shutil.copy(GATEWAY_TOML, target / "gateway.toml")
+    return str(target / "gateway.toml")
 
 
 @pytest.fixture(scope="module")
@@ -36,8 +59,16 @@ def _write(tmp_path: Path, *rows) -> Path:
 
 
 def test_loads_every_instance(dataset):
-    assert len(dataset.instances) == 21
+    assert len(dataset.instances) == ROWS
     assert all(len(i.base_commit) == 40 for i in dataset.instances)
+
+
+def test_shipped_dataset_is_valid():
+    # Only that it loads; its rows are the dataset repository's to change.
+    path = ROOT / "benchmarks" / "dataset.jsonl"
+    if not path.exists():
+        pytest.skip("no benchmarks/dataset.jsonl")
+    assert load_dataset(path).instances
 
 
 @pytest.mark.parametrize(
@@ -69,19 +100,16 @@ def test_patch_paths_include_both_sides():
 # Agent definitions
 
 
-@pytest.mark.parametrize("name", ["claude-code", "codex", "opencode"])
-def test_shipped_agents_load(name):
-    agent = load_agent(name, AGENTS)
-    assert agent.name == name
+@pytest.mark.parametrize("path", SHIPPED_AGENTS + sorted(AGENTS.glob("*.toml")), ids=lambda p: f"{p.parent.name}/{p.name}")
+def test_agent_definitions_load_and_render(path):
+    # Only that each definition is valid; versions and models are the user's to change.
+    agent = load_agent(str(path), AGENTS)
     assert agent.version in agent.rendered_install_commands()[0]
-
-
-@pytest.mark.parametrize("name", ["claude-code", "codex", "opencode"])
-def test_shipped_agents_inventory_avoids_npm9_long_crash(name):
+    agent.rendered_files("http://g", "t", "m")
+    agent.rendered_gateway_env("http://g", "t", "m")
     # Debian trixie's npm 9.2 crashes in `npm ls --long` on uninstalled optional
     # per-platform packages; --json reports them without failing.
-    agent = load_agent(name, AGENTS)
-    assert "--long" not in agent.inventory and "--json" in agent.inventory
+    assert "npm ls" not in agent.inventory or "--long" not in agent.inventory
 
 
 def test_version_override_must_be_exact():
@@ -347,7 +375,7 @@ def _grade(tmp_path, monkeypatch, *args, runner=None, backend=None, fetch=None, 
         return 200 if backend.started or port_busy else 0
 
     code = grade.main(
-        ["agents/codex.toml", "--var", str(tmp_path / "var"), *args],
+        [agent_path("codex"), "--var", str(tmp_path / "var"), "--gateway", gateway_path(tmp_path), "--dataset", str(DATASET), *args],
         out=out,
         runner=runner,
         backend=backend,
@@ -369,12 +397,12 @@ def test_grade_builds_once_and_cleans_up_every_sandbox(tmp_path, monkeypatch):
     assert len(runner.commands("podman", "build")) == 3  # environment, execution sandbox, gateway
     assert len(runner.commands("podman", "save")) == 3  # and the environment image, for evaluation
     assert len(backend.ops("load")) == 3
-    assert len(exec_creates(backend)) == 21
+    assert len(exec_creates(backend)) == ROWS
     evals = [c for c in backend.ops("create") if c[1].startswith("eval-")]
-    assert len(evals) == 21 and all(c[2].startswith("localhost/django-bench-env:") for c in evals)
-    assert len(backend.ops("create")) == len(backend.ops("destroy")) == 43  # and the gateway
-    assert out.count(" created for ") == 21 and out.count(" deleted") == 42
-    assert out.count(" tests resolved ") == 21 and "resolved 21 of 21 tasks" in out
+    assert len(evals) == ROWS and all(c[2].startswith("localhost/django-bench-env:") for c in evals)
+    assert len(backend.ops("create")) == len(backend.ops("destroy")) == 2 * ROWS + 1  # and the gateway
+    assert out.count(" created for ") == ROWS and out.count(" deleted") == 2 * ROWS
+    assert out.count(" tests resolved ") == ROWS and f"resolved {ROWS} of {ROWS} tasks" in out
     assert backend.calls[-1] == ("destroy", "inference-gateway")
     task = [c for c in backend.calls if c[0] != "load" and c[1] != "inference-gateway"]
     assert ("exec", "inference-gateway", "root", "/") in backend.calls  # chown/chmod of config and tokens
@@ -467,7 +495,8 @@ def test_grade_records_source_sha256_on_first_download(tmp_path, monkeypatch):
 def test_grade_dry_run_executes_nothing(tmp_path, monkeypatch):
     monkeypatch.chdir(ROOT)
     out = io.StringIO()
-    args = ["agents/claude-code.toml", "--dry-run", "--instance", "django__django-21127", "--var", str(tmp_path / "var")]
+    args = [agent_path("claude-code"), "--dry-run", "--instance", "django__django-21127", "--var", str(tmp_path / "var"),
+            "--gateway", gateway_path(tmp_path), "--dataset", str(DATASET)]
     assert grade.main(args, out=out, fetch=fake_fetch()) == 0
     text = out.getvalue()
     assert "$ podman build --file benchmarks/Dockerfile" in text
@@ -496,15 +525,12 @@ def test_grade_prints_full_rows(tmp_path, monkeypatch):
 def test_grade_rejects_bad_inputs(monkeypatch, capsys):
     monkeypatch.chdir(ROOT)
     assert grade.main(["agents/missing.toml"], out=io.StringIO()) == 2
-    assert grade.main(["agents/codex.toml", "--version", "latest"], out=io.StringIO()) == 2
-    assert grade.main(["agents/codex.toml", "--instance", "nope"], out=io.StringIO()) == 2
+    assert grade.main([agent_path("codex"), "--version", "latest"], out=io.StringIO()) == 2
+    assert grade.main([agent_path("codex"), "--instance", "nope", "--gateway", str(GATEWAY_TOML), "--dataset", str(DATASET)], out=io.StringIO()) == 2
     assert "error:" in capsys.readouterr().err
 
 
 # Inference gateway (ADR-0005)
-
-GATEWAY_TOML = ROOT / "gateway" / "gateway.toml"
-
 
 def _gateway_config(tmp_path, body):
     from agent_evaluation.gateway import load_gateway_config
@@ -532,13 +558,24 @@ api_base = "http://host.microsandbox.internal:11434"
 """
 
 
-def test_shipped_gateway_config_uses_openrouter_by_default():
+def test_shipped_gateway_config_is_valid():
+    # Only that it loads (the default is one of its models, api_bases are allowed);
+    # which models it lists is the user's choice.
+    from agent_evaluation.gateway import load_gateway_config
+
+    config = load_gateway_config(ROOT / "gateway" / "gateway.toml")
+    assert config.model(config.default_model)
+    config.gateway_network()
+    config.agent_network()
+
+
+def test_gateway_config_routes_models():
     from agent_evaluation.gateway import load_gateway_config
 
     config = load_gateway_config(GATEWAY_TOML)
-    assert config.default_model == "deepseek-v4-flash"
-    assert [m.name for m in config.models] == ["deepseek-v4-flash", "glm-5.3-free", "local-coder"]
-    assert config.model("deepseek-v4-flash").litellm_model == "openrouter/deepseek/deepseek-v4-flash-0731"
+    assert config.default_model == MODEL
+    assert [m.name for m in config.models] == [MODEL, "lan-model"]
+    assert config.model(MODEL).litellm_model == "openrouter/test-vendor/test-model"
     assert config.required_env() == ("OPENROUTER_API_KEY",)
     network = config.gateway_network()
     assert network.describe() == (
@@ -623,7 +660,7 @@ def test_grade_gives_each_attempt_its_own_token_and_revokes_it(tmp_path, monkeyp
     assert len(set(tokens)) == 2
     for env in backend.check_envs:
         assert env["GW_URL"] == "http://host.microsandbox.internal:4000"
-        assert env["GW_MODEL"] == "deepseek-v4-flash" and env["GW_API"] == "openai-responses"
+        assert env["GW_MODEL"] == MODEL and env["GW_API"] == "openai-responses"
         assert {"192.168.1.37:11434", "openrouter.ai:443"} <= set(env["GW_BLOCKED"].split(","))
     for name, network in backend.networks.items():
         if name.startswith("exec-"):
@@ -647,7 +684,7 @@ def test_grade_fails_task_when_gateway_check_fails(tmp_path, monkeypatch):
 
 
 def test_grade_smoke_and_model_options(tmp_path, monkeypatch):
-    args = ["--instance", "django__django-21127", "--smoke", "--model", "local-coder"]  # any configured model
+    args = ["--instance", "django__django-21127", "--smoke", "--model", "lan-model"]  # any configured model
     code, _, _, backend = _grade(tmp_path, monkeypatch, *args)
     assert code == 0 and backend.check_envs[0]["GW_SMOKE"] == "1"
     code, _, _, _ = _grade(tmp_path, monkeypatch, "--model", "unknown")
@@ -776,13 +813,13 @@ def test_grade_runs_agent_and_records_both_patches(tmp_path, monkeypatch):
     for hidden in (instance.patch, instance.test_patch, *instance.fail_to_pass, instance.pr_url):
         assert hidden not in prompt
     assert run["user"] == "bench" and run["cwd"] == "/workspace"
-    assert run["argv"][:4] == ["codex", "exec", "--model", "deepseek-v4-flash"]
+    assert run["argv"][:4] == ["codex", "exec", "--model", MODEL]
     assert run["env"]["EVAL_GATEWAY_TOKEN"] == backend.check_envs[0]["GW_TOKEN"]
     assert 'base_url = "http://host.microsandbox.internal:4000/v1"' in backend.written["/home/bench/.codex/config.toml"]
 
     run_dir = _run_dir(tmp_path)
     metadata = json.loads((run_dir / "run.json").read_text())
-    assert metadata["agent"]["version"] == "0.179.0" and metadata["model"] == "deepseek-v4-flash"
+    assert metadata["agent"]["version"] == "0.179.0" and metadata["model"] == MODEL
     assert metadata["dataset"]["instances"] == [instance.instance_id]
     (record,) = _records(tmp_path)
     assert record["instance_id"] == instance.instance_id and record["run_id"] == run_dir.name
@@ -854,7 +891,8 @@ def test_grade_check_only_does_not_run_the_agent(tmp_path, monkeypatch):
 def test_grade_claude_code_gets_the_prompt_and_gateway_env(tmp_path, monkeypatch):
     monkeypatch.chdir(ROOT)
     backend = FakeBackend()
-    args = ["agents/claude-code.toml", "--instance", "django__django-21127", "--var", str(tmp_path / "var")]
+    args = [agent_path("claude-code"), "--instance", "django__django-21127", "--var", str(tmp_path / "var"),
+            "--gateway", gateway_path(tmp_path), "--dataset", str(DATASET)]
     code = grade.main(args, out=io.StringIO(), runner=FakeRunner(), backend=backend, fetch=fake_fetch(),
                       environ={"OPENROUTER_API_KEY": "sk-or-test"},
                       http_get=lambda url, t: 200 if backend.started else 0)
@@ -862,7 +900,7 @@ def test_grade_claude_code_gets_the_prompt_and_gateway_env(tmp_path, monkeypatch
     (run,) = backend.agent_runs
     assert run["argv"][0] == "claude" and run["stdin"]
     assert run["env"]["ANTHROPIC_BASE_URL"] == "http://host.microsandbox.internal:4000"
-    assert run["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "deepseek-v4-flash"
+    assert run["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == MODEL
     assert run["env"]["HOME"] == "/home/bench"
 
 
@@ -989,12 +1027,13 @@ def test_grade_opencode_gets_the_task_as_an_argument(tmp_path, monkeypatch):
     monkeypatch.chdir(ROOT)
     backend = FakeBackend()
     instance = load_dataset(DATASET).get("django__django-21127")
-    args = ["agents/opencode.toml", "--instance", instance.instance_id, "--var", str(tmp_path / "var")]
+    args = [agent_path("opencode"), "--instance", instance.instance_id, "--var", str(tmp_path / "var"),
+            "--gateway", gateway_path(tmp_path), "--dataset", str(DATASET)]
     code = grade.main(args, out=io.StringIO(), runner=FakeRunner(), backend=backend, fetch=fake_fetch(),
                       environ={"OPENROUTER_API_KEY": "sk-or-test"}, http_get=lambda url, t: 200 if backend.started else 0)
     assert code == 0
     (run,) = backend.agent_runs
-    assert run["argv"][:6] == ["opencode", "run", "--model", "gateway/deepseek-v4-flash", "--format", "json"]
+    assert run["argv"][:6] == ["opencode", "run", "--model", f"gateway/{MODEL}", "--format", "json"]
     assert instance.problem_statement.strip() in run["argv"][-1] and run["stdin"] is None
     assert run["env"]["OPENCODE_DISABLE_FREE_MODELS"] == "1" and run["env"]["EVAL_GATEWAY_TOKEN"]
     config = json.loads(backend.written["/home/bench/.config/opencode/opencode.json"])

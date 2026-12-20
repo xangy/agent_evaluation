@@ -119,15 +119,12 @@ def test_golden_patches_pass_except_their_authors_edits():
 
     from agent_evaluation.dataset import load_dataset, patch_paths
 
-    dataset = load_dataset(Path(__file__).resolve().parents[1] / "benchmarks" / "dataset.jsonl")
+    # The frozen test rows; benchmarks/dataset.jsonl is managed elsewhere and may change.
+    dataset = load_dataset(Path(__file__).resolve().parent / "fixtures" / "dataset.jsonl")
     partial = {}
     for row in dataset.instances:
         result = sanitize(row.patch.encode(), set(patch_paths(row.test_patch)))
         assert result.classification in ("compliant", "partially_compliant"), row.instance_id
         if result.classification == "partially_compliant":
             partial[row.instance_id] = [f.path for f in result.files if not f.kept]
-    assert partial == {
-        "django__django-21194": ["AUTHORS"],
-        "django__django-21869": ["AUTHORS"],
-        "django__django-22370": ["AUTHORS"],
-    }
+    assert partial == {"django__django-21194": ["AUTHORS"]}

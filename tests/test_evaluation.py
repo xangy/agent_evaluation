@@ -91,7 +91,7 @@ def test_hidden_tests_run_offline_in_a_fresh_microvm_after_the_agent(tmp_path, m
     assert backend.networks[eval_name] == NO_NETWORK
 
     # Inputs: the source archive, test_patch and the evaluation patch, written as root.
-    row = json.loads((ROOT / "benchmarks" / "dataset.jsonl").read_text().splitlines()[1])
+    row = json.loads((ROOT / "tests" / "fixtures" / "dataset.jsonl").read_text().splitlines()[1])
     assert row["instance_id"] == "django__django-21127"
     assert ("copy", eval_name, "base.tar.gz", "/tmp/source.tar.gz") in [
         (c[0], c[1], "base.tar.gz", c[3]) for c in backend.ops("copy") if c[1] == eval_name

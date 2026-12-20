@@ -1,0 +1,16 @@
+# Gateway configuration for the test suite only. It is independent of
+# gateway/gateway.toml, which users edit freely to try other models.
+schema_version = 1
+port = 4000
+default_model = "test-model"
+
+[[models]]
+name = "test-model"
+litellm_model = "openrouter/test-vendor/test-model"
+api_base = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+
+[[models]]
+name = "lan-model"
+litellm_model = "ollama_chat/lan-model"
+api_base = "http://192.168.1.37:11434"
