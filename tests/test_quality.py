@@ -83,10 +83,14 @@ def test_quality_image_installs_the_tools_in_their_own_environment():
     assert "FROM localhost/django-bench-env:abc" in dockerfile
     assert "python -m venv /opt/quality" in dockerfile
     assert "black==26.5.1 flake8==7.3.0 isort==8.0.1 ruff==" in dockerfile
+    # dependencies resolved as of a fixed time, as for Django's own (benchmarks/Dockerfile)
+    assert f"pip=={q.QUALITY_PIP}" in dockerfile
+    assert f"--uploaded-prior-to={q.QUALITY_CUTOFF} black==" in dockerfile
     assert dockerfile.rstrip().endswith("USER bench")
     assert q.quality_tag("abc", tools) == f"localhost/django-bench-eval:abc-{tools.key}"
     other = q.QualityTools({"black": "26.5.2", "flake8": "7.3.0", "isort": "8.0.1"}, "x")
     assert other.key != tools.key
+    assert tools.describe()["uploaded_prior_to"] == q.QUALITY_CUTOFF
 
 
 def test_analysis_script_compiles_and_reads_its_settings():

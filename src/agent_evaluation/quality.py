@@ -54,6 +54,12 @@ CONVENTION_REPOS = {
 DEFAULT_CONVENTION_VERSIONS = {"black": "26.12.0", "isort": "9.0.2", "flake8": "7.5.0"}
 # The framework's own quality tools.
 QUALITY_VERSIONS = {"ruff": "0.17.8", "radon": "6.0.1", "pylint": "4.2.0"}
+# As for Django's test dependencies (benchmarks/Dockerfile): pip installs only what was on
+# PyPI at this time, so the tools' own dependencies (pylint's astroid, for example) are the
+# same on every rebuild. It must be later than every tool version above and every pin a
+# base commit can name; a later pin fails the image build. Move it deliberately (ADR-0016).
+QUALITY_CUTOFF = "2026-12-18T00:00:00Z"
+QUALITY_PIP = "26.3.1"  # the first pip with --uploaded-prior-to is 26.3, as in benchmarks/Dockerfile
 # Ruff rules for likely bugs and needless complexity. Style (E, W) and pyflakes (F) are
 # flake8's, so they count as conventions, not twice.
 RUFF_SELECT = ("B", "C4", "SIM", "PERF", "PLE", "PLW")
@@ -84,11 +90,14 @@ class QualityTools:
 
     @property
     def key(self) -> str:
-        text = json.dumps({"versions": self.versions, "ruff": RUFF_SELECT}, sort_keys=True)
+        text = json.dumps(
+            {"versions": self.versions, "ruff": RUFF_SELECT, "cutoff": QUALITY_CUTOFF, "pip": QUALITY_PIP},
+            sort_keys=True,
+        )
         return hashlib.sha256(text.encode()).hexdigest()[:12]
 
     def describe(self) -> dict[str, Any]:
-        return {"versions": self.versions, "conventions_from": self.source}
+        return {"versions": self.versions, "conventions_from": self.source, "uploaded_prior_to": QUALITY_CUTOFF}
 
 
 def parse_precommit(text: str) -> dict[str, str]:
@@ -140,7 +149,9 @@ def render_quality_dockerfile(env_tag: str, tools: QualityTools) -> str:
         f"FROM {env_tag}",
         "USER root",
         f"RUN python -m venv {QUALITY_ENV} \\",
-        f" && {QUALITY_ENV}/bin/pip install --no-cache-dir --disable-pip-version-check {packages} \\",
+        f" && {QUALITY_ENV}/bin/pip install --no-cache-dir --disable-pip-version-check pip=={QUALITY_PIP} \\",
+        f" && {QUALITY_ENV}/bin/pip install --no-cache-dir --disable-pip-version-check \\",
+        f"      --uploaded-prior-to={QUALITY_CUTOFF} {packages} \\",
         f" && {QUALITY_ENV}/bin/pip freeze > /etc/quality-packages.txt",
         "USER bench",
         "",

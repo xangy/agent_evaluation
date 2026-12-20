@@ -2,7 +2,8 @@
 
 For one task and one evaluation patch:
 
-1. create a fresh microVM from the environment image (no agent), with no network;
+1. create a fresh microVM from the environment image (no agent; with the analysis
+   tools added when quality is measured), with no network;
 2. copy in the same history-free source archive the agent got, and make the base
    commit the same way;
 3. as root, write the row's test_patch and the evaluation patch to /eval;

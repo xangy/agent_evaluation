@@ -18,7 +18,9 @@ Done so far, for each dataset row:
    destroy the microVM;
 9. sanitize the submission patch into the evaluation patch (ADR-0008);
 10. run the hidden tests against the evaluation patch in a fresh, offline
-    evaluation microVM built from the environment image (evaluation.py);
+    evaluation microVM built from the quality image (the environment image plus
+    the analysis tools; the environment image itself with --no-quality), and measure
+    the new code-quality and convention findings there (evaluation.py, quality.py);
 11. once the evaluation is complete, write the dataset's golden.patch and test.patch
     next to the agent's patches for review, and append the attempt to
     `var/runs/<run-id>/attempts.jsonl` (see records.py).
