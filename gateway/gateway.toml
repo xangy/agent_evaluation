@@ -6,7 +6,7 @@ schema_version = 1
 port = 4000
 
 # Model used by `grade` when --model is not given. Must be one of [[models]].
-default_model = "deepseek-v4-flash"
+default_model = "glm-5.3-flash"
 
 # One entry per model name an agent may request. `litellm_model` and `api_base`
 # are LiteLLM's; `api_key_env` names a variable read from the shell that runs
@@ -22,6 +22,16 @@ default_model = "deepseek-v4-flash"
 [[models]]
 name = "deepseek-v4-flash"
 litellm_model = "openrouter/deepseek/deepseek-v4-flash-0731"
+api_base = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+
+# OpenRouter, paid. OpenRouter offers no dated id for this model; its canonical
+# slug is z-ai/glm-5.3-flash-20260826 (check the run's inference.jsonl `model`
+# field if the snapshot matters). Supports tool calls; 1M context; about $0.04
+# per million input and $0.18 per million output tokens.
+[[models]]
+name = "glm-5.3-flash"
+litellm_model = "openrouter/z-ai/glm-5.3-flash"
 api_base = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
 

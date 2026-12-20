@@ -35,10 +35,11 @@ agent microVM ──http──▶ host.microsandbox.internal:4000 ──▶ gate
 
 ## Models
 
-`gateway.toml` has three models. Agents pick one with `grade --model`; the default is `deepseek-v4-flash`.
+`gateway.toml` has four models. Agents pick one with `grade --model`; the default is `glm-5.3-flash`.
 
 | Name | Served by | Cost |
 | --- | --- | --- |
+| `glm-5.3-flash` | OpenRouter, `z-ai/glm-5.3-flash`. OpenRouter has no dated id for it; the snapshot is `z-ai/glm-5.3-flash-20260826` | About $0.04 per million input and $0.18 per million output tokens, from the account's credits. |
 | `deepseek-v4-flash` | OpenRouter, `deepseek/deepseek-v4-flash-0731` (a dated id, so the model does not change between runs) | $0.06 per million input and $0.18 per million output tokens, from the account's credits. An attempt can send 1–4 million input tokens. |
 | `glm-5.3-free` | OpenRouter, `z-ai/glm-5.3:free` | Free. 20 requests a minute; 1,000 a day once $10 of credits have been bought (50 otherwise). Free providers may log or train on prompts, depending on the account's privacy settings. |
 | `local-coder` | Ollama at `http://192.168.1.37:11434` | Free. On a 16 GB machine it ran out of memory at about 20k tokens of context, which is too small for these agents. |
