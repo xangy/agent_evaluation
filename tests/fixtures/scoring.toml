@@ -1,0 +1,20 @@
+# Frozen copy for the test suite; scoring.toml at the repository root is the user's to change.
+# How `evaluate` weighs the observations into one score per run (ADR-0012).
+# Changing a weight needs no new runs: scores are recomputed from var/runs/ each time.
+# The weights must add up to 1. The report names this file and its sha256.
+schema_version = 1
+
+[weights]
+# Every target test (FAIL_TO_PASS) passes: pass@1, from one attempt per task.
+functional_correctness = 0.55
+# Share of existing tests (PASS_TO_PASS) that still pass.
+regression_prevention = 0.15
+# New findings the patch introduces: complexity, duplication, static analysis.
+# Not measured yet.
+code_quality = 0.10
+# New violations of the repository's own linters and configuration. Not measured yet.
+repository_conventions = 0.10
+# Inference cost, relative to the other run on the same task: the cheaper run scores 1.
+cost_efficiency = 0.07
+# Agent time, relative to the other run on the same task: the faster run scores 1.
+execution_efficiency = 0.03

@@ -52,6 +52,10 @@ def file_info(path: Path, data: bytes) -> dict[str, Any]:
 MAX_ERROR_CHARS = 300
 
 
+# Output item types that are tool calls, as the gateway logs them (chat, responses, Anthropic).
+TOOL_ITEMS = frozenset({"tool_call", "function_call", "custom_tool_call", "tool_use"})
+
+
 def _number(value: Any) -> float | None:
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
@@ -88,6 +92,8 @@ def inference_summary(path: Path) -> dict[str, Any]:
         "finish_reasons": {},
         "last_finish_reason": None,
         "output_items": {},
+        "tool_calls": 0,
+        "tools": None,  # calls per tool name; None if the gateway did not record names
         "models": [],
         "errors": [],
     }
@@ -96,6 +102,7 @@ def inference_summary(path: Path) -> dict[str, Any]:
     errors: Counter[str] = Counter()
     finishes: Counter[str] = Counter()
     items: Counter[str] = Counter()
+    tools: Counter[str] | None = None
     models: list[str] = []
     starts: list[float] = []
     ends: list[float] = []
@@ -135,6 +142,11 @@ def inference_summary(path: Path) -> dict[str, Any]:
                 last = (when, reason)
         for item in call.get("output") or []:
             items[str(item)] += 1
+            if str(item) in TOOL_ITEMS or str(item).endswith("_call"):
+                summary["tool_calls"] += 1
+        if isinstance(call.get("tools"), list):
+            tools = tools if tools is not None else Counter()
+            tools.update(str(name) for name in call["tools"])
         model = call.get("model")
         if isinstance(model, str) and model not in models:
             models.append(model)
@@ -150,6 +162,7 @@ def inference_summary(path: Path) -> dict[str, Any]:
     summary["finish_reasons"] = dict(finishes.most_common())
     summary["last_finish_reason"] = last[1] if last else None
     summary["output_items"] = dict(items.most_common())
+    summary["tools"] = dict(tools.most_common()) if tools is not None else None
     summary["models"] = models
     summary["errors"] = [{"error": error, "count": count} for error, count in errors.most_common()]
     return summary

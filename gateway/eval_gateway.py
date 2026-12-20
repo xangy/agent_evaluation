@@ -125,28 +125,49 @@ def _get(obj: Any, key: str) -> Any:
     return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
 
 
+_TOOL_NAME_CHARS = re.compile(r"[^A-Za-z0-9_.:-]")
+_RESPONSES_TOOL_TYPES = {"function_call", "custom_tool_call", "mcp_call"}  # carry a `name`
+
+
+def _tool_name(name: Any) -> str:
+    """A tool's name only (never its arguments), reduced to a safe, short identifier."""
+    return _TOOL_NAME_CHARS.sub("_", str(name or "unknown"))[:64]
+
+
 def _ending(response: Any) -> dict[str, Any]:
-    """Why the model's reply ended and what it contained, without the content itself."""
+    """Why the model's reply ended, what it contained and which tools it called, without content or arguments."""
     if response is None:
         return {}
     choices = _get(response, "choices")
     if choices:  # chat completions
         first = choices[0]
         message = _get(first, "message") or {}
+        calls = _get(message, "tool_calls") or []
         return {
             "finish_reason": _get(first, "finish_reason"),
-            "output": ["text"] * bool(_get(message, "content")) + ["tool_call"] * len(_get(message, "tool_calls") or []),
+            "output": ["text"] * bool(_get(message, "content")) + ["tool_call"] * len(calls),
+            "tools": [_tool_name(_get(_get(call, "function"), "name")) for call in calls],
         }
     output = _get(response, "output")
     if output is not None:  # responses
         incomplete = _get(response, "incomplete_details")
+        types = [_get(item, "type") for item in output]
         return {
             "finish_reason": _get(response, "status") if not incomplete else f"incomplete:{_get(incomplete, 'reason')}",
-            "output": [_get(item, "type") for item in output],
+            "output": types,
+            "tools": [
+                _tool_name(_get(item, "name")) if kind in _RESPONSES_TOOL_TYPES else _tool_name(kind)
+                for item, kind in zip(output, types)
+                if kind in _RESPONSES_TOOL_TYPES or (isinstance(kind, str) and kind.endswith("_call"))
+            ],
         }
     content = _get(response, "content")
     if content is not None:  # anthropic messages
-        return {"finish_reason": _get(response, "stop_reason"), "output": [_get(block, "type") for block in content]}
+        return {
+            "finish_reason": _get(response, "stop_reason"),
+            "output": [_get(block, "type") for block in content],
+            "tools": [_tool_name(_get(block, "name")) for block in content if _get(block, "type") == "tool_use"],
+        }
     return {}
 
 

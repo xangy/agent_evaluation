@@ -180,19 +180,27 @@ def test_does_not_log_unbound_or_unsafe_attempts(hooks):
 
 
 @pytest.mark.parametrize("response, expected", [
-    ({"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [{}]}}]},
-     {"finish_reason": "tool_calls", "output": ["tool_call"]}),
+    ({"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [
+        {"function": {"name": "bash", "arguments": '{"cmd": "secret"}'}}, {}]}}]},
+     {"finish_reason": "tool_calls", "output": ["tool_call", "tool_call"], "tools": ["bash", "unknown"]}),
     ({"status": "completed", "output": [{"type": "reasoning"}, {"type": "message"}]},
-     {"finish_reason": "completed", "output": ["reasoning", "message"]}),
+     {"finish_reason": "completed", "output": ["reasoning", "message"], "tools": []}),
+    ({"status": "completed", "output": [{"type": "function_call", "name": "exec_command", "arguments": "ls"},
+                                        {"type": "local_shell_call"}, {"type": "custom_tool_call", "name": "apply patch!"}]},
+     {"output": ["function_call", "local_shell_call", "custom_tool_call"],
+      "tools": ["exec_command", "local_shell_call", "apply_patch_"]}),
     ({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": []},
      {"finish_reason": "incomplete:max_output_tokens", "output": []}),
     ({"stop_reason": "end_turn", "content": [{"type": "text"}]}, {"finish_reason": "end_turn", "output": ["text"]}),
+    ({"stop_reason": "tool_use", "content": [{"type": "text"}, {"type": "tool_use", "name": "Bash", "input": {"command": "x"}}]},
+     {"finish_reason": "tool_use", "output": ["text", "tool_use"], "tools": ["Bash"]}),
 ])
 def test_logs_how_each_reply_ended_without_its_content(hooks, response, expected):
     kwargs = {"standard_logging_object": {"metadata": {"user_api_key_alias": "attempt-2"}}}
     asyncio.run(hooks.handler.async_log_success_event(kwargs, response, 0, 1))
     record = json.loads((hooks.tmp / "inference" / "attempt-2.jsonl").read_text().splitlines()[-1])
     assert {k: record[k] for k in expected} == expected
+    assert "secret" not in json.dumps(record) and "input" not in record  # names only, never arguments
 
 
 @pytest.mark.parametrize(

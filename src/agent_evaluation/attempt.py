@@ -63,6 +63,8 @@ How to submit:
   /workspace/submission.patch contains your complete fix. Do not end your turn before that.
 - Only /workspace/submission.patch is collected. Everything else is discarded. If it
   is missing when you finish, the attempt has no submission.
+- Your submission will be evaluated and scored after you finish. An attempt without
+  a submission scores nothing, so submit your best fix even if you are unsure of it.
 """
 
 

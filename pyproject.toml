@@ -9,10 +9,13 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "microsandbox==0.8.5",
+    "rich>=15.0.0",
 ]
 
 [project.scripts]
 grade = "agent_evaluation.grade:main_entry"
+baseline = "agent_evaluation.compare:baseline_entry"
+evaluate = "agent_evaluation.compare:evaluate_entry"
 
 [build-system]
 requires = ["uv_build>=0.13.17,<0.14.0"]
