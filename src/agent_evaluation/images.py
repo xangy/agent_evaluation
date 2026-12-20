@@ -114,6 +114,17 @@ class ImageBuilder:
             stream=True,
         )
 
+    def build_generated(self, dockerfile_text: str, tag: str, build_dir: Path) -> None:
+        """Build a generated Dockerfile with an empty context, e.g. the quality image (quality.py)."""
+        dockerfile = build_dir / "Dockerfile"
+        if not self.runner.dry_run:
+            build_dir.mkdir(parents=True, exist_ok=True)
+            dockerfile.write_text(dockerfile_text)
+        self.runner.run(
+            ["podman", "build", "--file", str(dockerfile), "--tag", tag, str(build_dir)],
+            stream=True,
+        )
+
     def build_gateway(self, tag: str, gateway_dir: Path) -> None:
         self.runner.run(
             ["podman", "build", "--file", str(gateway_dir / "Containerfile"), "--tag", tag, str(gateway_dir)],

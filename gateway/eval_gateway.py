@@ -50,18 +50,74 @@ ALLOWED_ROUTES = frozenset(
 )
 
 # Provider-side (server-executed) tools could reach the internet, e.g. fetch the
-# upstream fix. Client-side tools (plain functions, Codex's local_shell and custom
-# tools) execute inside the agent microVM and are allowed. Provider-prefixed types
-# such as OpenRouter's "openrouter:web_search" are matched too.
+# upstream fix. Client-side tools (plain functions, Anthropic's bash and text
+# editor, Codex's local_shell, apply_patch and custom tools) execute inside the
+# agent microVM and are allowed. Types are matched by prefix, so dated versions
+# (Anthropic's web_search_20260318, code_execution_20260521, mcp_toolset,
+# computer_toolset_20260801; OpenAI's web_search_preview, computer_use_preview)
+# and provider-prefixed ones (OpenRouter's "openrouter:web_search") are covered.
+# The advisor tool runs another model than the one granted to the attempt.
 _SERVER_TOOL = re.compile(
     r"^(?:[a-z0-9_-]+:)?(web_search|web_fetch|code_execution|code_interpreter|file_search|mcp|"
-    r"image_generation|computer|bash_code_execution|text_editor_code_execution)"
+    r"image_generation|computer|bash_code_execution|text_editor_code_execution|advisor)"
 )
 
-# Request fields that turn on provider-side search or browsing without a tool:
-# OpenAI's web_search_options (OpenRouter maps it to its web plugin), OpenRouter's
-# plugins (web, file parsing), and extra_body, which LiteLLM forwards unchecked.
-_SERVER_FIELDS = ("web_search_options", "plugins", "extra_body")
+# Request fields refused on every route, because they reach outside the request:
+# - provider-side search without a tool: OpenAI's web_search_options (OpenRouter
+#   maps it to its web plugin) and OpenRouter's plugins (web, file parsing);
+# - extra_body, which LiteLLM forwards unchecked;
+# - another model than the one granted: `fallbacks` (Anthropic's server-side
+#   fallbacks, and LiteLLM's own);
+# - configuration stored at the provider: Anthropic's `container` (code-execution
+#   containers and skills) and OpenAI's stored `prompt` (which can carry tools);
+# - client-side routing and credentials, which LiteLLM can honour: api_base,
+#   base_url, api_key and user_config.
+_SERVER_FIELDS = (
+    "web_search_options", "plugins", "extra_body", "fallbacks", "container", "prompt",
+    "api_base", "base_url", "api_key", "user_config",
+)
+
+# Where a request's content may sit: chat `messages`, Anthropic's `system`, and
+# the Responses API's `input` and `instructions`.
+_CONTENT_FIELDS = ("messages", "system", "input", "instructions")
+_MAX_DEPTH = 32
+
+
+def _remote_content(value: Any, depth: int = 0) -> str | None:
+    """The first piece of content the provider would fetch from a URL, or None.
+
+    Providers fetch URL-sourced images and documents on their own servers: an
+    Anthropic block with "source": {"type": "url"}, an `image_url` that is not a
+    data: URL (chat and Responses), and a Responses `file_url`. Inline (base64)
+    content stays allowed. The agent's own tool-call arguments are not read.
+    """
+    if depth > _MAX_DEPTH:
+        return "content nested too deeply"
+    if isinstance(value, list):
+        for item in value:
+            found = _remote_content(item, depth + 1)
+            if found:
+                return found
+        return None
+    if not isinstance(value, dict):
+        return None
+    source = value.get("source")
+    if isinstance(source, dict) and source.get("type") == "url":
+        return f"{value.get('type') or 'content'} with a URL source"
+    image = value.get("image_url")
+    url = image.get("url") if isinstance(image, dict) else image
+    if isinstance(url, str) and not url.startswith("data:"):
+        return "image_url that is not a data: URL"
+    if value.get("file_url"):
+        return "file_url"
+    for key, item in value.items():
+        if key in ("input", "arguments") and value.get("type") in ("tool_use", "function_call", "custom_tool_call"):
+            continue  # the agent's own tool call, executed in its microVM
+        if isinstance(item, (dict, list)):
+            found = _remote_content(item, depth + 1)
+            if found:
+                return found
+    return None
 
 _lock = threading.Lock()
 _tokens: dict[str, dict[str, Any]] = {}
@@ -218,6 +274,10 @@ class EvalGatewayHandler(CustomLogger):
         for field in _SERVER_FIELDS:
             if data.get(field):
                 raise HTTPException(status_code=403, detail=f"request field {field!r} is not allowed")
+        for field in _CONTENT_FIELDS:
+            remote = _remote_content(data.get(field))
+            if remote:
+                raise HTTPException(status_code=403, detail=f"content the provider would fetch is not allowed: {remote}")
         with _lock:
             _usage.setdefault(attempt, {"requests": 0, "cost": 0.0})["requests"] += 1
         return data

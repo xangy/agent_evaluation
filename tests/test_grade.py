@@ -235,6 +235,8 @@ class FakeBackend:
         test_word=lambda test_id: "ok",
         test_exit=0,
         eval_step_failure=None,
+        quality_findings=((), ()),
+        quality_output=None,
     ):
         from agent_evaluation.sandbox import ExecResult
 
@@ -257,6 +259,9 @@ class FakeBackend:
         self.eval_scripts = []
         self.eval_stdin = {}
         self.test_runs = []
+        self.quality_findings = quality_findings  # findings before and after the patch
+        self.quality_output = quality_output  # raw analysis stdout, overrides quality_findings
+        self.quality_runs = []
 
     async def image_exists(self, tag):
         return tag in self.images
@@ -293,6 +298,13 @@ class FakeBackend:
 
         self.calls.append(("exec", sandbox, user, cwd))
         script = argv[2] if argv[:2] == ["sh", "-c"] else ""
+        if sandbox.startswith("eval-") and argv[0] == "/opt/quality/bin/python":
+            self.quality_runs.append({"user": user, "cwd": cwd, "stdin": json.loads(stdin),
+                                      "after": [script for script, _, _ in self.eval_scripts]})
+            if self.quality_output is not None:
+                return ExecResult(0, self.quality_output, "")
+            findings = self.quality_findings[min(len(self.quality_runs), 2) - 1]
+            return ExecResult(0, json.dumps({"files": [], "tools": {}, "findings": list(findings)}), "")
         if sandbox.startswith("eval-"):
             self.eval_scripts.append((script, user, cwd))
             if stdin is not None:
@@ -394,12 +406,13 @@ def test_grade_builds_once_and_cleans_up_every_sandbox(tmp_path, monkeypatch):
     code, out, runner, backend = _grade(tmp_path, monkeypatch)
     assert code == 0
     assert "images   1 environment, 1 execution-sandbox" in out
-    assert len(runner.commands("podman", "build")) == 3  # environment, execution sandbox, gateway
-    assert len(runner.commands("podman", "save")) == 3  # and the environment image, for evaluation
+    # environment, execution sandbox, gateway, and the quality image for evaluation
+    assert len(runner.commands("podman", "build")) == 4
+    assert len(runner.commands("podman", "save")) == 3  # the environment image itself is not loaded
     assert len(backend.ops("load")) == 3
     assert len(exec_creates(backend)) == ROWS
     evals = [c for c in backend.ops("create") if c[1].startswith("eval-")]
-    assert len(evals) == ROWS and all(c[2].startswith("localhost/django-bench-env:") for c in evals)
+    assert len(evals) == ROWS and all(c[2].startswith("localhost/django-bench-eval:") for c in evals)
     assert len(backend.ops("create")) == len(backend.ops("destroy")) == 2 * ROWS + 1  # and the gateway
     assert out.count(" created for ") == ROWS and out.count(" deleted") == 2 * ROWS
     assert out.count(" tests resolved ") == ROWS and f"resolved {ROWS} of {ROWS} tasks" in out
@@ -412,8 +425,10 @@ def test_grade_builds_once_and_cleans_up_every_sandbox(tmp_path, monkeypatch):
     assert task[0][2].startswith("localhost/execution-sandbox:") and "-codex-0.179.0-" in task[0][2]
     assert task[1][3] == "/tmp/source.tar.gz"
     assert task[2] == ("exec", name, "bench", "/workspace")
-    dockerfiles = list((tmp_path / "var" / "builds").glob("*/Dockerfile"))
-    assert len(dockerfiles) == 1 and "@openai/codex@0.179.0" in dockerfiles[0].read_text()
+    dockerfiles = sorted((tmp_path / "var" / "builds").glob("*/Dockerfile"))
+    assert len(dockerfiles) == 2
+    assert "@openai/codex@0.179.0" in dockerfiles[1].read_text()
+    assert "/opt/quality/bin/pip install" in dockerfiles[0].read_text()
 
 
 def test_grade_separates_environments_by_requirements(tmp_path, monkeypatch):
@@ -422,7 +437,7 @@ def test_grade_separates_environments_by_requirements(tmp_path, monkeypatch):
     code, out, runner, _ = _grade(tmp_path, monkeypatch, *ids, fetch=fake_fetch(by_commit))
     assert code == 0
     assert "images   2 environment, 2 execution-sandbox" in out
-    assert len(runner.commands("podman", "build")) == 5  # 2 environments, 2 sandboxes, 1 gateway
+    assert len(runner.commands("podman", "build")) == 7  # 2 environments, 2 sandboxes, 2 quality, 1 gateway
 
 
 def test_grade_skips_existing_images(tmp_path, monkeypatch):
@@ -439,7 +454,10 @@ def test_grade_skips_existing_images(tmp_path, monkeypatch):
     )
     from agent_evaluation.gateway import gateway_tag
 
-    images = {execution_sandbox_tag(key, agent), gateway_tag(), env_tag(key)}
+    from agent_evaluation.quality import DEFAULT_CONVENTION_VERSIONS, QualityTools, quality_tag
+
+    tools = QualityTools(dict(DEFAULT_CONVENTION_VERSIONS), "")
+    images = {execution_sandbox_tag(key, agent), gateway_tag(), env_tag(key), quality_tag(key, tools)}
     runner = FakeRunner(existing={env_tag(key), *images})
     backend = FakeBackend(images=images)
     code, out, runner, backend = _grade(
@@ -574,13 +592,19 @@ def test_gateway_config_routes_models():
 
     config = load_gateway_config(GATEWAY_TOML)
     assert config.default_model == MODEL
-    assert [m.name for m in config.models] == [MODEL, "lan-model"]
+    assert [m.name for m in config.models] == [MODEL, "lan-model", "vendor-model"]
     assert config.model(MODEL).litellm_model == "openrouter/test-vendor/test-model"
-    assert config.required_env() == ("OPENROUTER_API_KEY",)
+    assert config.required_env() == ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY")
     network = config.gateway_network()
     assert network.describe() == (
-        "egress openrouter.ai:443, 192.168.1.37:11434; dns; domains checked by sni; published 127.0.0.1:4000"
+        "egress openrouter.ai:443, 192.168.1.37:11434, api.anthropic.com:443; dns; domains checked by sni; "
+        "published 127.0.0.1:4000"
     )
+    # A run's gateway serves, needs keys for and reaches only the run's model.
+    served = config.serving("lan-model")
+    assert [m.name for m in served.models] == ["lan-model"] and served.required_env() == ()
+    assert served.gateway_network().describe() == "egress 192.168.1.37:11434; published 127.0.0.1:4000"
+    assert [m["model_name"] for m in config.serving(MODEL).litellm_config()["model_list"]] == [MODEL]
     assert config.agent_network().describe() == "egress host:4000"
     assert config.guest_url() == "http://host.microsandbox.internal:4000"
 
@@ -645,11 +669,9 @@ def test_grade_gives_each_attempt_its_own_token_and_revokes_it(tmp_path, monkeyp
     ids = ["--instance", "django__django-21127", "--instance", "django__django-21194"]
     code, out, _, backend = _grade(tmp_path, monkeypatch, *ids)
     assert code == 0
-    # The gateway: only Ollama on the host, port published; LiteLLM runs as `gateway` with the hook path.
+    # The gateway reaches only the run's model server, port published; LiteLLM runs as `gateway`.
     assert backend.networks["inference-gateway"].describe() == (
-        (
-        "egress openrouter.ai:443, 192.168.1.37:11434; dns; domains checked by sni; published 127.0.0.1:4000"
-    )
+        "egress openrouter.ai:443; dns; domains checked by sni; published 127.0.0.1:4000"
     )
     assert backend.start_env["OPENROUTER_API_KEY"] == "sk-or-test"
     start = backend.ops("start")[0]
@@ -661,7 +683,8 @@ def test_grade_gives_each_attempt_its_own_token_and_revokes_it(tmp_path, monkeyp
     for env in backend.check_envs:
         assert env["GW_URL"] == "http://host.microsandbox.internal:4000"
         assert env["GW_MODEL"] == MODEL and env["GW_API"] == "openai-responses"
-        assert {"192.168.1.37:11434", "openrouter.ai:443"} <= set(env["GW_BLOCKED"].split(","))
+        # Every model server in gateway.toml stays unreachable from the agent, not only the run's.
+        assert {"192.168.1.37:11434", "openrouter.ai:443", "api.anthropic.com:443"} <= set(env["GW_BLOCKED"].split(","))
     for name, network in backend.networks.items():
         if name.startswith("exec-"):
             assert network.describe() == "egress host:4000"
@@ -1045,9 +1068,19 @@ def test_grade_opencode_gets_the_task_as_an_argument(tmp_path, monkeypatch):
     assert backend.check_envs[0]["GW_API"] == "openai-chat"
 
 
-def test_grade_needs_the_openrouter_key(tmp_path, monkeypatch, capsys):
+def test_grade_needs_the_key_of_the_run_model_only(tmp_path, monkeypatch, capsys):
     code, _, _, backend = _grade(tmp_path, monkeypatch, "--instance", "django__django-21127", environ={})
-    assert code == 2 and "set OPENROUTER_API_KEY" in capsys.readouterr().err and not backend.calls
+    err = capsys.readouterr().err
+    assert code == 2 and "set OPENROUTER_API_KEY" in err and "model test-model" in err and not backend.calls
+    # A provider's own key is enough for its model; other providers' keys are neither needed nor passed.
+    code, _, _, backend = _grade(tmp_path, monkeypatch, "--instance", "django__django-21127", "--model", "vendor-model",
+                                 environ={"ANTHROPIC_API_KEY": "sk-ant-test"})
+    assert code == 0
+    assert backend.start_env["ANTHROPIC_API_KEY"] == "sk-ant-test" and "OPENROUTER_API_KEY" not in backend.start_env
+    assert backend.networks["inference-gateway"].describe().startswith("egress api.anthropic.com:443; dns")
+    code, _, _, backend = _grade(tmp_path, monkeypatch, "--instance", "django__django-21127", "--model", "lan-model",
+                                 environ={})
+    assert code == 0 and "OPENROUTER_API_KEY" not in backend.start_env  # a local model needs no key
     code, _, _, _ = _grade(tmp_path, monkeypatch, "--dry-run", "--instance", "django__django-21127", environ={})
     assert code == 0  # a dry run needs no key
 
@@ -1056,10 +1089,7 @@ def test_gateway_checks_its_own_egress_at_start(tmp_path, monkeypatch):
     code, out, _, backend = _grade(tmp_path, monkeypatch, "--instance", "django__django-21127", "--check-only")
     assert code == 0
     (env,) = backend.egress_envs
-    assert json.loads(env["EGRESS"]) == [
-        {"host": "openrouter.ai", "port": 443, "tls": True},
-        {"host": "192.168.1.37", "port": 11434, "tls": False},
-    ]
+    assert json.loads(env["EGRESS"]) == [{"host": "openrouter.ai", "port": 443, "tls": True}]
     assert "gateway    ok   reach model server" in out
 
 

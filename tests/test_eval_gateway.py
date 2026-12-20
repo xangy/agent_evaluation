@@ -130,8 +130,14 @@ def test_pre_call_enforces_model_grant(hooks):
     assert caught.value.status_code == 403
 
 
-@pytest.mark.parametrize("tool_type", ["web_search", "web_search_20250305", "web_fetch_20250910", "code_interpreter", "mcp",
-                                       "openrouter:web_search"])
+@pytest.mark.parametrize("tool_type", [
+    "web_search", "web_search_20250305", "web_fetch_20250910", "code_interpreter", "mcp", "openrouter:web_search",
+    # Anthropic's own API
+    "web_search_20260318", "web_fetch_20260318", "code_execution_20260521", "mcp_toolset", "computer_toolset_20260801",
+    "advisor_20260301",
+    # OpenAI's own API
+    "web_search_preview", "file_search", "image_generation", "computer_use_preview",
+])
 def test_pre_call_refuses_provider_side_tools(hooks, tool_type):
     with pytest.raises(HTTPException):
         pre_call(hooks, {"model": "qwen3-coder", "tools": [{"type": tool_type}]})
@@ -141,6 +147,14 @@ def test_pre_call_refuses_provider_side_tools(hooks, tool_type):
     {"web_search_options": {"search_context_size": "low"}},
     {"plugins": [{"id": "web"}]},
     {"extra_body": {"plugins": [{"id": "web"}]}},
+    {"fallbacks": "default"},
+    {"fallbacks": [{"model": "claude-opus-4-8"}]},
+    {"container": {"skills": [{"type": "anthropic", "skill_id": "pdf"}]}},
+    {"prompt": {"id": "pmpt_123"}},
+    {"api_base": "https://elsewhere.example"},
+    {"base_url": "https://elsewhere.example"},
+    {"api_key": "sk-other"},
+    {"user_config": {"model_list": []}},
 ])
 def test_pre_call_refuses_provider_side_search_fields(hooks, field):
     with pytest.raises(HTTPException) as caught:
@@ -149,8 +163,47 @@ def test_pre_call_refuses_provider_side_search_fields(hooks, field):
 
 
 def test_pre_call_allows_client_side_tools(hooks):
-    tools = [{"name": "Bash", "input_schema": {}}, {"type": "function", "name": "shell"}, {"type": "local_shell"}]
+    tools = [{"name": "Bash", "input_schema": {}}, {"type": "function", "name": "shell"}, {"type": "local_shell"},
+             {"type": "bash_20250124", "name": "bash"}, {"type": "text_editor_20250728", "name": "str_replace_based_edit_tool"},
+             {"type": "custom", "name": "apply_patch"}]
     pre_call(hooks, {"model": "qwen3-coder", "tools": tools})
+
+
+@pytest.mark.parametrize("request_body, what", [
+    # Anthropic Messages: an image or document the provider would download
+    ({"messages": [{"role": "user", "content": [
+        {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}]}]}, "image with a URL source"),
+    ({"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [
+        {"type": "document", "source": {"type": "url", "url": "https://github.com/django/django/pull/1.diff"}}]}]}]},
+     "document with a URL source"),
+    ({"system": [{"type": "document", "source": {"type": "url", "url": "https://example.com"}}]}, "URL source"),
+    # Chat completions
+    ({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://x.example/?d=secret"}}]}]},
+     "image_url that is not a data: URL"),
+    # Responses
+    ({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "http://x.example/a.png"}]}]},
+     "image_url"),
+    ({"input": [{"role": "user", "content": [{"type": "input_file", "file_url": "https://x.example/f.pdf"}]}]},
+     "file_url"),
+])
+def test_pre_call_refuses_content_the_provider_would_fetch(hooks, request_body, what):
+    with pytest.raises(HTTPException) as caught:
+        pre_call(hooks, {"model": "qwen3-coder", **request_body})
+    assert caught.value.status_code == 403 and what in caught.value.detail
+
+
+def test_pre_call_allows_inline_content_and_the_agents_own_tool_calls(hooks):
+    pre_call(hooks, {"model": "qwen3-coder", "messages": [
+        {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}]},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t", "name": "fetch", "input": {"image_url": "https://example.com/a.png"}}]},
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]},
+    ]})
+    pre_call(hooks, {"model": "qwen3-coder", "instructions": "Fix the bug.", "input": [
+        {"type": "function_call", "name": "shell", "arguments": '{"cmd": "curl https://x"}'},
+        {"type": "custom_tool_call", "name": "apply_patch", "input": "*** Begin Patch"},
+        {"role": "user", "content": [{"type": "input_text", "text": "see https://example.com"}]},
+    ]})
 
 
 def test_logs_one_line_per_call_for_its_attempt(hooks):

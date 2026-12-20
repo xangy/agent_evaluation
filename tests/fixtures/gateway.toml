@@ -14,3 +14,10 @@ api_key_env = "OPENROUTER_API_KEY"
 name = "lan-model"
 litellm_model = "ollama_chat/lan-model"
 api_base = "http://192.168.1.37:11434"
+
+# A provider's own API, with its own key.
+[[models]]
+name = "vendor-model"
+litellm_model = "anthropic/vendor-model"
+api_base = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"

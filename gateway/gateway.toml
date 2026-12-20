@@ -10,9 +10,11 @@ default_model = "glm-5.3-flash"
 
 # One entry per model name an agent may request. `litellm_model` and `api_base`
 # are LiteLLM's; `api_key_env` names a variable read from the shell that runs
-# `grade`. The gateway microVM may connect only to the api_base hosts listed here
-# (host.microsandbox.internal means this Mac). Plain http is accepted only for
-# this Mac and private (LAN) IP addresses.
+# `grade`. Only the run's model is served: `grade` needs and passes only that
+# model's key, and the gateway microVM may connect only to that model's api_base
+# host (host.microsandbox.internal means this Mac). Plain http is accepted only
+# for this Mac and private (LAN) IP addresses. Any LiteLLM provider works; the
+# entries below cover OpenRouter, Anthropic's and OpenAI's own APIs, and Ollama.
 #
 # Every agent (Claude Code, Codex, OpenCode) uses the model chosen with --model;
 # Claude Code's background models are routed to it as well.
@@ -35,12 +37,29 @@ litellm_model = "openrouter/z-ai/glm-5.3-flash"
 api_base = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
 
-# OpenRouter, paid, expensive: about $8 per million input tokens ($0.40 when
-# cached) and $40 per million output tokens. No dated id; the snapshot is
-# openai/gpt-6.2-astra-20261117. Supports tool calls; 1M context. The name
-# matches OpenAI's model id, so Codex finds its metadata for this model.
+# Anthropic's own API, with an Anthropic key: about $4 per million input tokens
+# ($0.20 when cached) and $20 per million output tokens; 1M context. Claude Code
+# speaks Anthropic's Messages API, so the gateway passes it on untranslated.
+[[models]]
+name = "claude-opus-5-5"
+litellm_model = "anthropic/claude-opus-5-5"
+api_base = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+
+# OpenAI's own API, with an OpenAI key. Expensive: about $8 per million input
+# tokens ($0.40 when cached) and $40 per million output tokens; 1M context. The
+# name is OpenAI's model id, so Codex finds its metadata for this model.
 [[models]]
 name = "gpt-6.2-astra"
+litellm_model = "openai/gpt-6.2-astra"
+api_base = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+
+# The same model through OpenRouter, paid from its credits, same price. No dated
+# id; the snapshot is openai/gpt-6.2-astra-20261117. OpenRouter checks the
+# worst case (max output x price) against the remaining credits before a call.
+[[models]]
+name = "openrouter-gpt-6.2-astra"
 litellm_model = "openrouter/openai/gpt-6.2-astra"
 api_base = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"

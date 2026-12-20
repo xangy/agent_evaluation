@@ -7,6 +7,8 @@ For one task and one evaluation patch:
    commit the same way;
 3. as root, write the row's test_patch and the evaluation patch to /eval;
 4. as bench: apply test_patch, then `git apply --check` and apply the evaluation patch;
+   with quality tools in the image, the touched Python files are analysed just before
+   and just after the evaluation patch is applied (quality.py, ADR-0011);
 5. run the FAIL_TO_PASS and PASS_TO_PASS tests with the benchmark's documented
    command (benchmarks/README.md), streaming the output to host files;
 6. destroy the microVM, then parse the output on the host, one status per test ID.
@@ -24,6 +26,7 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
+from agent_evaluation import quality as q
 from agent_evaluation.attempt import OutputLog
 from agent_evaluation.dataset import Instance, patch_paths
 from agent_evaluation.images import GUEST_USER, GUEST_WORKSPACE, slug
@@ -167,12 +170,39 @@ async def run_hidden_tests(
     name: str,
     output_dir: Path | None,
     timeout: float = DEFAULT_TEST_TIMEOUT,
+    quality: q.QualityTools | None = None,
 ) -> dict[str, Any]:
-    """Grade one evaluation patch against the row's hidden tests. Returns the `tests` record."""
+    """Grade one evaluation patch against the row's hidden tests. Returns the `tests` record.
+
+    With `quality` (the image then is the quality image), the touched Python files are
+    also analysed before and after the patch; that record is returned under "quality".
+    """
     record: dict[str, Any] = {"image": image, "sandbox": name, "resolved": None}
+    files = q.touched_python_files(list(patch_paths(evaluation_patch)))
+    analysis: dict[str, Any] = {}
+
+    def quality_record(reason: str | None = None) -> dict[str, Any] | None:
+        if quality is None:
+            return None
+        if reason:
+            return q.quality_not_run(reason, quality)
+        if not files:
+            return q.summarize(quality, files, {"findings": [], "errors": {}, "truncated": False},
+                               {"findings": [], "errors": {}, "truncated": False})
+        if "before" not in analysis or "after" not in analysis:
+            return q.quality_not_run(analysis.get("error", "the analysis did not finish"), quality)
+        return q.summarize(quality, files, analysis["before"], analysis["after"])
+
+    def with_quality(result: dict[str, Any], reason: str | None = None) -> dict[str, Any]:
+        measured = quality_record(reason)
+        return result if measured is None else {**result, "quality": measured}
+
     overlap = sorted(set(patch_paths(evaluation_patch)) & set(row.test_patch_paths()))
     if overlap:  # the sanitizer drops these; never let them through
-        return {**record, "status": "error", "reason": f"evaluation patch touches test_patch files: {overlap}"}
+        return with_quality(
+            {**record, "status": "error", "reason": f"evaluation patch touches test_patch files: {overlap}"},
+            "the evaluation patch touches test_patch files",
+        )
     labels = list(dict.fromkeys([*row.fail_to_pass, *row.pass_to_pass]))
     groups = split_labels(labels)
     runs: list[dict[str, Any]] = []
@@ -180,6 +210,26 @@ async def run_hidden_tests(
     async with execution_sandbox(
         backend, name, image, network=NO_NETWORK, max_duration=timeout * len(groups) + SANDBOX_GRACE
     ) as sandbox:
+
+        async def analyse(when: str) -> None:
+            if quality is None or not files or "error" in analysis:
+                return
+            result = await backend.exec(
+                sandbox,
+                [f"{q.QUALITY_ENV}/bin/python", "-I", "-c", q.ANALYSIS_SCRIPT],
+                user=GUEST_USER,
+                cwd=GUEST_WORKSPACE,
+                timeout=STEP_TIMEOUT,
+                stdin=q.analysis_input(files),
+            )
+            try:
+                if result.exit_code != 0:
+                    raise q.QualityError(
+                        f"exited {result.exit_code}: {(result.stderr or result.stdout).strip()[-500:]}"
+                    )
+                analysis[when] = q.parse_analysis(result.stdout)
+            except q.QualityError as exc:
+                analysis["error"] = f"{when} the patch: {exc}"
 
         async def step(script: str, user: str, cwd: str, stdin: bytes | None = None) -> str | None:
             result = await backend.exec(
@@ -204,10 +254,16 @@ async def run_hidden_tests(
         if any(settings == SPATIALITE_SETTINGS for settings, _ in groups):
             steps.append(("spatialite settings", SPATIALITE_SCRIPT, GUEST_USER, TESTS_DIR, None, "setup_failed"))
         for label, script, user, cwd, stdin, failure in steps:
+            if label == "apply evaluation patch":
+                await analyse("before")
             problem = await step(script, user, cwd, stdin)
             if problem:
-                return {**record, "status": failure, "reason": f"{label} {problem}",
-                        "resolved": False if failure == "patch_failed" else None}
+                return with_quality(
+                    {**record, "status": failure, "reason": f"{label} {problem}",
+                     "resolved": False if failure == "patch_failed" else None},
+                    f"{label} failed",
+                )
+        await analyse("after")
 
         for settings, group in groups:
             suffix = "" if settings == SQLITE_SETTINGS else f"-{settings}"
@@ -239,7 +295,7 @@ async def run_hidden_tests(
                 "stderr": stderr.summary(),
             })
 
-    return {**record, **summarize(row, runs, output_dir)}
+    return with_quality({**record, **summarize(row, runs, output_dir)})
 
 
 def summarize(row: Instance, runs: list[dict[str, Any]], output_dir: Path | None) -> dict[str, Any]:

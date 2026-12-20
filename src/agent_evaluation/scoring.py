@@ -6,7 +6,11 @@ weights in scoring.toml, never stored by `grade`. The rules, per task and per ru
 - functional_correctness: 1 if every target test (FAIL_TO_PASS) passed, else 0 (pass@1).
 - regression_prevention: the share of existing tests (PASS_TO_PASS) that still pass.
   Kept apart from the target tests, so a regression is not counted twice.
-- code_quality, repository_conventions: not measured yet (None).
+- code_quality, repository_conventions: 1 / (1 + new findings), where new findings are
+  those the patch adds to the files it touches (quality.py, ADR-0011). 0 when the run
+  measured quality but the patch did not get that far (no submission, not graded, or it
+  does not apply), as with correctness. Not measured (None) for runs graded without
+  quality, or when the analysis itself failed.
 - cost_efficiency, execution_efficiency: relative to the other run on the same task,
   only on tasks where both runs submitted a patch: the cheaper (faster) run scores 1 and
   the other scores cheaper / its own. A run without a submission is already scored 0 on
@@ -16,9 +20,10 @@ weights in scoring.toml, never stored by `grade`. The rules, per task and per ru
 
 Submitting is the agent's choice: a task without a submission scores 0 on correctness
 and regressions. Tasks with an infrastructure failure on either side are not scored.
-Each component is the mean over the tasks it applies to; a run's score is the weighted
-sum, out of the measured weight. With two components not measured, the most a run can
-score is 80, and the report says so.
+Each component is the mean over the tasks where it is measured on both sides; a run's
+score is the weighted sum, out of the measured weight. When a component is not measured
+on any shared task (e.g. a baseline graded before quality was measured), the most a run
+can score drops by that weight, and the report says so.
 """
 
 from __future__ import annotations
@@ -50,7 +55,7 @@ LABELS = {
     "cost_efficiency": "Cost efficiency",
     "execution_efficiency": "Execution efficiency",
 }
-NOT_MEASURED = frozenset({"code_quality", "repository_conventions"})
+QUALITY_COMPONENTS = ("code_quality", "repository_conventions")
 
 
 class ScoringError(ValueError):
@@ -90,6 +95,18 @@ def _relative(own: float | None, other: float | None) -> float | None:
     return 1.0 if own <= 0 or own == best else best / own
 
 
+def quality_component(task: "Task", component: str) -> float | None:
+    if not task.quality_enabled:
+        return None
+    new = task.new_findings(component)
+    if new is not None:
+        return 1 / (1 + new)
+    graded = task.classification in ("compliant", "partially_compliant")
+    if not task.submitted or not graded or task.tests == "patch_failed":
+        return 0.0  # the patch never reached the analysis, as with correctness
+    return None  # the analysis failed or was not run: not measured
+
+
 def task_components(task: "Task", other: "Task") -> dict[str, float | None]:
     """Each component of one side's score on one task, from 0 to 1; None if not measured."""
     both = task.submitted and other.submitted  # efficiency compares two patches, or nothing
@@ -97,16 +114,15 @@ def task_components(task: "Task", other: "Task") -> dict[str, float | None]:
         "cost_efficiency": _relative(task.cost, other.cost) if both else None,
         "execution_efficiency": _relative(task.agent_time, other.agent_time) if both else None,
     }
+    quality = {c: quality_component(task, c) for c in QUALITY_COMPONENTS}
     if not task.submitted:
-        return {"functional_correctness": 0.0, "regression_prevention": 0.0, "code_quality": None,
-                "repository_conventions": None, **efficiency}
+        return {"functional_correctness": 0.0, "regression_prevention": 0.0, **quality, **efficiency}
     ftp, ptp = task.fail_to_pass or {}, task.pass_to_pass or {}
     tested = task.tests == "completed"
     return {
         "functional_correctness": float(tested and ftp.get("total", 0) > 0 and ftp.get("passed") == ftp.get("total")),
         "regression_prevention": (ptp.get("passed", 0) / ptp["total"] if ptp.get("total") else 1.0) if tested else 0.0,
-        "code_quality": None,
-        "repository_conventions": None,
+        **quality,
         **efficiency,
     }
 
@@ -120,9 +136,12 @@ def score(comparison: "Comparison", scoring: Scoring) -> dict[str, Any]:
             "baseline": task_components(base_tasks[i], cand_tasks[i]),
             "candidate": task_components(cand_tasks[i], base_tasks[i]),
         }
-    # A component is measured if it applies to at least one task; its mean covers those tasks.
-    measured = [c for c in COMPONENTS if any(per_task[i][side][c] is not None for i in per_task for side in per_task[i])]
-    applies = {c: [i for i in per_task if per_task[i]["baseline"][c] is not None] for c in COMPONENTS}
+    # A component applies to a task when both sides have a value; it is measured if it
+    # applies to at least one task, and its mean covers those tasks.
+    applies = {
+        c: [i for i in per_task if all(per_task[i][side][c] is not None for side in per_task[i])] for c in COMPONENTS
+    }
+    measured = [c for c in COMPONENTS if applies[c]]
     result: dict[str, Any] = {
         "scoring": {"path": str(scoring.path), "sha256": scoring.sha256, "weights": scoring.weights},
         "measured": measured,

@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TextIO
 from urllib.parse import urlsplit
@@ -102,6 +102,11 @@ class GatewayConfig:
 
     def required_env(self) -> tuple[str, ...]:
         return tuple(sorted({r.api_key_env for r in self.models if r.api_key_env}))
+
+    def serving(self, name: str) -> GatewayConfig:
+        """The gateway for one run: only the run's model, so it needs only that model's key
+        and reaches only that model's server."""
+        return replace(self, models=(self.model(name),))
 
     def gateway_network(self) -> NetworkSpec:
         """The gateway reaches only its models' api_base hosts; DNS only if one is a domain."""
@@ -208,9 +213,14 @@ def gateway_tag(gateway_dir: Path = GATEWAY_DIR) -> str:
 
 
 def provider_env(config: GatewayConfig, environ: Mapping[str, str]) -> dict[str, str]:
+    """The provider keys the gateway needs, from grade's environment; pass `serving(model)`
+    so only the run's model's key is required and handed to the gateway."""
     missing = [name for name in config.required_env() if not environ.get(name)]
     if missing:
-        raise GatewayError(f"set {', '.join(missing)} in the shell that runs grade ({config.path} needs them)")
+        models = ", ".join(r.name for r in config.models if r.api_key_env in missing)
+        raise GatewayError(
+            f"set {', '.join(missing)} in the shell that runs grade (model {models} in {config.path} needs it)"
+        )
     return {name: environ[name] for name in config.required_env()}
 
 

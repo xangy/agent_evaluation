@@ -42,7 +42,7 @@ def _attempt(instance, resolved=True, submitted=True, classification="compliant"
     }
 
 
-def _run(var, run_id, started, agent, model, attempts, dataset_sha="d1"):
+def _run(var, run_id, started, agent, model, attempts, dataset_sha="d1", quality=False):
     path = var / "runs" / run_id
     path.mkdir(parents=True)
     metadata = {
@@ -51,6 +51,7 @@ def _run(var, run_id, started, agent, model, attempts, dataset_sha="d1"):
         "model": model, "litellm_model": f"openrouter/x/{model}",
         "dataset": {"path": "benchmarks/dataset.jsonl", "sha256": dataset_sha},
         "task_template_sha256": "t1", "agent_timeout": 3600, "tests": {"timeout": 1800},
+        "quality": {"enabled": quality},
     }
     (path / "run.json").write_text(json.dumps(metadata))
     lines = []
@@ -125,7 +126,7 @@ def test_report_compares_only_shared_tasks(var):
     out = io.StringIO()
     evaluate_main(["--var", str(var), "--scoring", SCORING, "--no-save", "1"], out=out)
     text = out.getvalue()
-    assert "Compared on the **3** tasks both runs graded." in text
+    assert "**Final score** on the 3 tasks both runs graded: baseline" in text
     assert "the candidate also graded 1 task(s) the baseline did not (t9)" in text
     assert "Baseline resolved **1 of 3**, candidate **2 of 3**." in text
     assert "Newly resolved by the candidate: t2, t3" not in text  # t3 was not resolved by the candidate
@@ -184,6 +185,7 @@ def test_infrastructure_failures_are_not_counted_and_can_be_regraded(tmp_path):
     assert "infrastructure failure (provider or framework error) in either run: t1" in text
     assert "Baseline resolved **1 of 1**, candidate **1 of 1**." in text
     assert "| t1 | resolved | infrastructure failure | not counted |" in text
+    assert "**Final score** on the 1 task both runs graded (1 more not counted after an infrastructure failure):" in text
     assert "--instance t1\n```" in text
 
 
@@ -271,12 +273,17 @@ def test_target_tests_and_existing_tests_are_scored_apart():
     assert task_components(patch_failed, regressed)["regression_prevention"] == 0.0
 
 
-def test_report_gives_the_score_first_in_one_line_and_in_full_at_the_end(var):
+def test_report_ends_with_the_score_and_the_tasks_it_covers(var):
     baseline_main(["--var", str(var), "1"], out=io.StringIO())
     out = io.StringIO()
     evaluate_main(["--var", str(var), "--scoring", SCORING, "--no-save", "1"], out=out)
     text = out.getvalue()
-    assert text.index("**Score:** baseline") < text.index("## Tasks resolved") < text.index("## Per task") < text.index("## Score")
+    assert "**Score:**" not in text  # no score line above the details
+    assert text.index("## Tasks resolved") < text.index("## Per task") < text.index("## Score") < text.index("**Final score**")
+    final = [line for line in text.splitlines() if line.startswith("**Final score**")][0]
+    assert final.endswith("out of 80.") and "details in Score" not in final
+    # Then only the pointer to the details.
+    assert text.rstrip().splitlines()[-1] == "For the details behind the score, scroll up."
     assert "| Code quality | 10 | not measured | not measured |  |" in text
     assert "The most a run can score is 80." in text
     assert "one task's functional correctness is worth 18.3 points" in text
@@ -307,3 +314,72 @@ def test_evaluate_reports_a_bad_scoring_config(var, tmp_path, capsys):
     bad.write_text("schema_version = 1")
     assert evaluate_main(["--var", str(var), "--scoring", str(bad), "1"], out=io.StringIO()) == 2
     assert "must set exactly" in capsys.readouterr().err
+
+
+def _quality(conventions=0, code=0, findings=(), status="completed"):
+    if status != "completed":
+        return {"status": status, "reason": "before the patch: analysis output is not JSON"}
+    return {"status": "completed", "reason": None, "files": ["django/x.py"],
+            "new": {"repository_conventions": conventions, "code_quality": code}, "findings": list(findings)}
+
+
+@pytest.fixture
+def quality_var(tmp_path):
+    var = tmp_path / "var"
+    finding = {"category": "quality", "tool": "radon", "path": "django/x.py", "code": "complexity",
+               "message": "f is above complexity 10", "line": 7, "value": 14, "before": 11}
+    base = [_attempt("t1"), _attempt("t2"), _attempt("t3", submitted=False), _attempt("t4")]
+    for attempt, quality in zip(base, (_quality(), _quality(conventions=1), None, _quality())):
+        if quality:
+            attempt["quality"] = quality
+    cand = [_attempt("t1"), _attempt("t2"), _attempt("t3"), _attempt("t4")]
+    for attempt, quality in zip(cand, (_quality(code=1, findings=[finding]), _quality(conventions=3),
+                                       _quality(), _quality(status="not_run"))):
+        attempt["quality"] = quality
+    _run(var, "r1-base", "2026-12-19T16:23:45Z", "codex", "deepseek", base, quality=True)
+    _run(var, "r2-cand", "2026-12-20T11:40:00Z", "codex", "glm", cand, quality=True)
+    _run(var, "r0-old", "2026-12-18T10:00:00Z", "codex", "deepseek", [_attempt(f"t{i}") for i in range(1, 5)])
+    return var
+
+
+def test_quality_scores_one_over_one_plus_new_findings(quality_var):
+    runs = {name: load_run(quality_var / "runs" / name) for name in ("r1-base", "r2-cand")}
+    result = score(compare(runs["r1-base"], runs["r2-cand"]), load_scoring(Path(SCORING)))
+    assert result["measured_weight"] == 100
+    # t4: the candidate's analysis failed, so t4 is not scored on quality for either run.
+    assert result["applies_to"]["code_quality"] == result["applies_to"]["repository_conventions"] == 3
+    b, c = result["baseline"]["components"], result["candidate"]["components"]
+    # t3: the baseline did not submit, so it scores 0, as on correctness.
+    assert b["repository_conventions"] == pytest.approx((1 + 1 / 2 + 0) / 3)
+    assert c["repository_conventions"] == pytest.approx((1 + 1 / 4 + 1) / 3)
+    assert b["code_quality"] == pytest.approx(2 / 3) and c["code_quality"] == pytest.approx((1 / 2 + 1 + 1) / 3)
+
+
+def test_quality_against_a_baseline_graded_without_it_is_not_measured(quality_var):
+    old, cand = load_run(quality_var / "runs" / "r0-old"), load_run(quality_var / "runs" / "r2-cand")
+    result = score(compare(old, cand), load_scoring(Path(SCORING)))
+    assert result["measured_weight"] == 80 and "code_quality" not in result["measured"]
+    assert result["candidate"]["components"]["code_quality"] is None
+
+
+def test_report_lists_new_findings_and_failed_analyses(quality_var):
+    baseline_main(["--var", str(quality_var), "r1-base"], out=io.StringIO())
+    out = io.StringIO()
+    evaluate_main(["--var", str(quality_var), "--scoring", SCORING, "--no-save", "r2-cand"], out=out)
+    text = out.getvalue()
+    section = text[text.index("## Code quality and conventions"):text.index("## Per task")]
+    assert "| New convention findings | 1 | 3 | ×3.00 |" in section
+    assert "Candidate: `django/x.py:7` radon complexity f is above complexity 10 (14, was 11)" in section
+    assert "Baseline: no new findings." in section
+    assert ("Candidate: not analysed, so not scored on quality for either run: "
+            "t4 (before the patch: analysis output is not JSON)") in section
+    assert "Baseline: not analysed" not in section  # t3 has no submission: scored 0, not skipped
+    assert "| Code quality | 10 |" in text and "The most a run can score is" not in text
+    assert "Code quality and conventions score 1 / (1 + new findings) per task, on the 3 tasks" in text
+
+    baseline_main(["--var", str(quality_var), "r0-old"], out=io.StringIO())
+    out = io.StringIO()
+    evaluate_main(["--var", str(quality_var), "--scoring", SCORING, "--no-save", "r2-cand"], out=out)
+    text = out.getvalue()
+    assert "Baseline: graded without the quality analysis" in text
+    assert "Not measured on both runs: code quality, repository conventions. The most a run can score is 80." in text

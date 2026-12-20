@@ -87,7 +87,7 @@ def test_hidden_tests_run_offline_in_a_fresh_microvm_after_the_agent(tmp_path, m
     creates = [c for c in backend.calls if c[0] in ("create", "destroy") and c[1] != "inference-gateway"]
     assert [c[0] for c in creates] == ["create", "destroy", "create", "destroy"]  # agent first, then evaluation
     eval_name = creates[2][1]
-    assert eval_name.startswith("eval-django-django-21127-") and creates[2][2].startswith("localhost/django-bench-env:")
+    assert eval_name.startswith("eval-django-django-21127-") and creates[2][2].startswith("localhost/django-bench-eval:")
     assert backend.networks[eval_name] == NO_NETWORK
 
     # Inputs: the source archive, test_patch and the evaluation patch, written as root.
@@ -163,8 +163,68 @@ def test_no_tests_option_skips_the_evaluation_microvm(tmp_path, monkeypatch):
     code, out, backend, record, _ = _attempt(tmp_path, monkeypatch, "--no-tests")
     assert code == 0 and "tests" not in record
     assert not [c for c in backend.ops("create") if c[1].startswith("eval-")]
-    assert not [c for c in backend.ops("load") if "django-bench-env" in c[1]]
+    assert not [c for c in backend.ops("load") if "django-bench-e" in c[1]]
+    assert "quality" not in record
 
 
 def test_submission_constant_is_compliant():
     assert SUBMISSION.startswith(b"diff --git a/django/")
+
+
+# Code quality and repository conventions (quality.py)
+
+LONG_LINE = {"category": "conventions", "tool": "flake8", "path": "django/utils/text.py", "code": "E501",
+             "message": "line too long (91 > 88 characters)", "line": 3}
+NESTED_IF = {"category": "quality", "tool": "ruff", "path": "django/utils/text.py", "code": "SIM102",
+             "message": "Use a single `if` statement", "line": 9}
+
+
+def test_quality_is_measured_before_and_after_the_evaluation_patch(tmp_path, monkeypatch):
+    code, out, backend, record, task_dir = _attempt(
+        tmp_path, monkeypatch, quality_findings=([LONG_LINE], [{**LONG_LINE, "line": 4}, NESTED_IF])
+    )
+    assert code == 0
+    before, after = backend.quality_runs
+    assert before["user"] == after["user"] == "bench" and before["cwd"] == "/workspace"
+    assert before["stdin"]["files"] == ["django/utils/text.py"]
+    assert not any("git apply /eval/evaluation.patch" in script for script in before["after"])  # base files
+    assert any("git apply /eval/test.patch" in script for script in before["after"])  # with test_patch
+    assert any("git apply /eval/evaluation.patch" in script for script in after["after"])
+    quality = record["quality"]
+    assert quality["status"] == "completed" and quality["files"] == ["django/utils/text.py"]
+    assert quality["new"] == {"repository_conventions": 0, "code_quality": 1}  # the long line was already there
+    assert quality["findings"] == [{**NESTED_IF, "value": None}]
+    assert "quality" not in record["tests"]
+    assert "quality conventions +0, code quality +1 new findings in 1 file (ruff SIM102 ×1)" in out
+    run = json.loads((task_dir.parent / "run.json").read_text())
+    assert run["quality"]["enabled"] and run["images"]["quality"][0].startswith("localhost/django-bench-eval:")
+    (tools,) = run["quality"]["tools"].values()
+    assert tools["conventions_from"] == "framework defaults for black, flake8, isort"  # the fake fetch has no pins
+
+
+def test_no_quality_option_uses_the_environment_image(tmp_path, monkeypatch):
+    code, out, backend, record, task_dir = _attempt(tmp_path, monkeypatch, "--no-quality")
+    assert code == 0 and "quality" not in record and not backend.quality_runs
+    evals = [c for c in backend.ops("create") if c[1].startswith("eval-")]
+    assert evals[0][2].startswith("localhost/django-bench-env:")
+    assert not json.loads((task_dir.parent / "run.json").read_text())["quality"]["enabled"]
+
+
+def test_patch_that_does_not_apply_is_not_analysed_after(tmp_path, monkeypatch):
+    code, out, backend, record, _ = _attempt(tmp_path, monkeypatch, eval_step_failure="--check /eval/evaluation.patch")
+    assert len(backend.quality_runs) == 1  # before only
+    assert record["quality"]["status"] == "not_run"
+    assert record["quality"]["reason"] == "apply evaluation patch failed"
+
+
+def test_unusable_analysis_output_is_not_run_not_zero(tmp_path, monkeypatch):
+    code, out, backend, record, _ = _attempt(tmp_path, monkeypatch, quality_output="Traceback: boom")
+    assert code == 0 and record["tests"]["status"] == "completed"
+    assert len(backend.quality_runs) == 1  # no point analysing after
+    assert record["quality"]["status"] == "not_run"
+    assert record["quality"]["reason"] == "before the patch: analysis output is not JSON"
+
+
+def test_unusable_submission_has_quality_not_run(tmp_path, monkeypatch):
+    code, out, backend, record, _ = _attempt(tmp_path, monkeypatch, submission=None)
+    assert record["quality"] == {**record["quality"], "status": "not_run", "reason": "evaluation patch missing"}

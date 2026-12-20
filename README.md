@@ -1,84 +1,166 @@
 # agent-evaluation
 
-Evaluates coding agents on the Django benchmark in `benchmarks/`. Design: [`docs/adr/`](docs/adr/README.md) and [`docs/implementation-plan.md`](docs/implementation-plan.md). Agent definitions: [`agents/`](agents/README.md).
+Evaluates coding-agent harnesses (agent, version, model and configuration) on the Django benchmark in `benchmarks/`. Design: [`docs/adr/`](docs/adr/README.md) and [`docs/implementation-plan.md`](docs/implementation-plan.md). Agent definitions: [`agents/`](agents/README.md).
 
-Commands: `grade` and `evaluate`.
+1. `grade` runs a harness on benchmark tasks and records the results.
+2. `baseline` marks the graded run of the harness you use today.
+3. `evaluate` compares another graded run with that baseline and scores both.
 
-`grade AGENT.toml` does the following:
-- It builds the execution-sandbox image for the agent and the inference gateway image.
-- It starts the gateway, which is LiteLLM in its own microVM ([`gateway/`](gateway/README.md)).
-- For each dataset row, it creates a microVM with the Django source at `base_commit`. The gateway is the microVM's only network route.
-- It checks from inside the microVM that only the gateway is reachable.
-- It runs the agent on the problem statement until it exits or `--agent-timeout` passes.
-- It collects only `/workspace/submission.patch`, deletes the microVM, and sanitizes the submission patch into the evaluation patch.
-- It runs the hidden tests against a `compliant` or `partially_compliant` evaluation patch in a fresh evaluation microVM. That microVM uses the environment image without the agent and has no network. It gets the same source, then `test_patch`, then the evaluation patch (`git apply --check` first). It runs every `FAIL_TO_PASS` and `PASS_TO_PASS` test with the benchmark's command and reads one result per test. The task is resolved only if all of them pass. The run ends with `resolved N of M tasks`.
-- It records the attempt in `var/runs/<run-id>/`: `run.json`, `attempts.jsonl` (one line per task, both patches inline, test results under `tests`, model usage, cost and timing under `inference`), `summary.json` (per-task rows and run totals, including cost per resolved task and note counts). An attempt without a usable submission also gets `notes`: why no patch was submitted, from fixed rules over the end of the logs (last model calls, agent exit), for any agent, for example `empty_reply_after_tool` or `model_call_failed`, and per task `submission.patch`, `evaluation.patch`, `inference.jsonl`, `agent.stdout`, `agent.stderr`, `tests.stdout` and `tests.stderr`.
+## Setup
 
-The existing-test regression check (ADR-0010, phase 1) and the code-quality checks (ADR-0011) are not implemented yet.
-
-Prerequisites:
-- Podman with a running machine (`podman machine start`).
-- `OPENROUTER_API_KEY` exported in the shell. The default model in `gateway/gateway.toml` is served by OpenRouter; `--model local-coder` uses the Ollama server instead and needs no key.
-- Port 4000 free on `127.0.0.1`.
-
-microsandbox is a Python dependency and ships its own runtime.
+Requirements:
+- Tested on an Apple Silicon Mac with macOS 14 or later. Linux with KVM should work but is untested; on x86_64, regenerate the gateway's lock for that platform ([`gateway/README.md`](gateway/README.md#upgrading-litellm)). Intel Macs cannot run microsandbox's microVMs.
+- [uv](https://docs.astral.sh/uv/).
+- [Podman](https://podman.io/), with a running machine on macOS. `grade` builds its images with Podman; `baseline` and `evaluate` do not need it. Docker cannot replace it.
 
 ```sh
-uv run grade agents/codex.toml --dry-run                      # print builds and sandbox operations only
+brew install podman      # on Linux, your distribution's podman package; no machine needed
+podman machine init      # macOS, once
+podman machine start     # macOS, after each restart
+uv sync                  # Python 3.12, the project's dependencies and its commands
+```
+
+`uv sync` also installs microsandbox, which ships its own microVM runtime: it needs no Docker, Podman or other daemon to run the microVMs.
+
+The commands below use `uv run`. To type them without it, activate the environment once per shell. For example, to compare Codex with Claude Code on five tasks:
+
+```sh
+source .venv/bin/activate
+export OPENROUTER_API_KEY=...   # both agents use the gateway's default model, on OpenRouter
+grade agents/claude-code.toml --instance django__django-21127 --instance django__django-21869 \
+  --instance django__django-22258 --instance django__django-22340 --instance django__django-22348
+grade agents/codex.toml --instance django__django-21127 --instance django__django-21869 \
+  --instance django__django-22258 --instance django__django-22340 --instance django__django-22348
+baseline                        # choose the claude-code run
+evaluate                        # choose the codex run: the report compares it with Claude Code
+```
+
+## Grade a harness
+
+```sh
 uv run grade agents/codex.toml --instance django__django-21127
-uv run grade agents/claude-code.toml --instance django__django-21127 --smoke   # plus one tiny inference call
-uv run grade agents/claude-code.toml --version 2.1.352        # every row
-uv run pytest
+```
+
+For each task, `grade` does the following:
+- It runs the agent in a microVM whose only network route is an inference gateway ([`gateway/`](gateway/README.md)).
+- It keeps only the agent's `django/**/*.py` changes.
+- It runs the hidden tests on them in a fresh, offline microVM, and measures the code quality and repository conventions of the files it touched.
+
+Each run is recorded in `var/runs/<run-id>/`.
+
+Prerequisites:
+- Podman with a running machine ([Setup](#setup)). `grade` stops with "podman is required to build images" if it is missing, and asks you to run `podman machine start` if the machine is stopped.
+- The API key of the provider that serves the harness's model, exported in the shell. Only that one is needed (next section).
+- Port 4000 free on `127.0.0.1`.
+
+### Models and API keys
+
+A harness's model is a name from [`gateway/gateway.toml`](gateway/README.md). Each name says which provider serves it and which key it needs. `grade` asks for that key only, and gives it only to the gateway, never to the agent.
+
+| Harness | Model | Provider | Key |
+| --- | --- | --- | --- |
+| `agents/claude-code-anthropic.toml` | `claude-opus-5-5` | Anthropic | `ANTHROPIC_API_KEY` |
+| `agents/codex-openai.toml` | `gpt-6.2-astra` | OpenAI | `OPENAI_API_KEY` |
+| `agents/codex.toml`, `agents/claude-code.toml`, `agents/opencode.toml` | `glm-5.3-flash` (the gateway default) | OpenRouter | `OPENROUTER_API_KEY` |
+| any agent with `--model local-coder` | `local-coder` | Ollama on your network | none |
+
+```sh
+export ANTHROPIC_API_KEY=...        # only the key your harness needs
+uv run grade agents/claude-code-anthropic.toml --instance django__django-21127
+```
+
+OpenRouter is optional. To use another model or provider, add it to `gateway/gateway.toml` and pass `--model`, or set `model` in an agent definition ([`agents/`](agents/README.md)). Use a key made for this project, with a spending limit at the provider.
+
+Examples:
+
+```sh
+uv run grade agents/codex.toml                                  # every task in the dataset
+uv run grade agents/codex.toml --instance django__django-21127 --instance django__django-22348
+uv run grade agents/codex.toml --model glm-5.3-flash            # another model from gateway/gateway.toml
+uv run grade agents/claude-code.toml --version 2.1.352          # another agent version
+uv run grade agents/codex.toml --dry-run                        # print what would run, run nothing
 ```
 
 Options:
-- `--instance ID` (repeatable).
-- `--version`.
-- `--model` (a name from `gateway/gateway.toml`). Without it, `grade` uses the agent definition's `model`, then the gateway's `default_model`.
-- `--gateway` (default `gateway/gateway.toml`).
-- `--smoke`.
-- `--agent-timeout SECONDS` (default 3600).
+- `--instance ID` (repeatable): grade only these tasks. Default: every task.
+- `--model NAME`: a model from `gateway/gateway.toml`. Default: the agent definition's `model`, then the gateway's `default_model`.
+- `--version`: the exact agent version, instead of the definition's default.
+- `--agent-timeout SECONDS` (default 3600): deadline for each agent run.
 - `--test-timeout SECONDS` (default 1800): deadline for each hidden-test run.
-- `--no-tests` (stop after the evaluation patch; no evaluation microVM).
-- `--check-only` (check the sandbox and gateway; do not run the agent).
-- `--dataset` (default `benchmarks/dataset.jsonl`).
-- `--var` (default `var/`, gitignored: caches, build contexts, temporary image archives, `attempts/<id>/inference.jsonl`).
-- `--dry-run`.
-- `--full`.
+- `--no-tests`: do not run the hidden tests.
+- `--no-quality`: do not measure code quality and conventions.
+- `--smoke`: also send one tiny inference request through the gateway for each task.
+- `--check-only`: only check the sandbox and the gateway; do not run the agent.
+- `--dry-run`: print the builds and sandbox operations without running them.
+- `--dataset` (default `benchmarks/dataset.jsonl`), `--gateway` (default `gateway/gateway.toml`) and `--var` (default `var/`).
+- `--full`: print each dataset row in full, as JSON.
 
-## Comparing a harness against your baseline
+## Compare a harness with your baseline
 
-Runs are compared against a **baseline**: a run of the harness you use today (agent, version, model and configuration). Only code is involved; no model judges the results.
+**1. Choose the baseline** (the harness you use today):
 
 ```sh
-uv sync                  # once, to install the commands
-uv run baseline          # choose your baseline from the graded runs
-uv run evaluate          # choose a candidate run and compare it with the baseline
-uv run baseline --show   # print the current baseline
+uv run baseline
 ```
 
-Both commands list the runs as readable options, such as `codex-0.179.0-deepseek-v4-flash (tested on 19/12/2026 16:23 hours UTC; 5 tasks, 3 resolved)`. They also accept a number from the list, a run id or a unique prefix of one. `evaluate` names the baseline above its list and does not offer it.
+It lists the graded runs and asks for a number:
 
-**What the report shows** for the baseline and the candidate, side by side, with no combined score:
-- tasks resolved, with the tasks each side gained or lost;
-- compliance with the submission rules (only `django/**/*.py`), including any files dropped;
-- tokens: new and cached input, output, reasoning, the largest context and the number of model calls;
-- cost: total, per task, per resolved task, and the median task-by-task ratio. Price is shown, not weighted: whether a more expensive model is worth it is your call;
-- time: total and median agent time, time waiting for the model, and time spent outside model calls;
-- tool use: the number of tool calls and, for runs graded after the gateway began logging them, the calls per tool name;
-- why attempts ended without a submission.
+```
+Which run is the harness you use today?
+  1. codex-0.179.0-deepseek-v4-flash (tested on 19/12/2026 16:23 hours UTC; 5 tasks, 3 resolved)
+  2. claude-code-2.1.352-deepseek-v4-flash (tested on 19/12/2026 16:43 hours UTC; 5 tasks, 2 resolved)
+  ...
+```
 
-**Which tasks are compared:**
-- Only the tasks both runs graded. If the candidate also graded other tasks, the report says the datasets differ and ignores them.
-- If the candidate lacks some of the baseline's tasks, or the two runs share none, the report gives the `grade` command that grades the candidate on the baseline's tasks.
-- A task where either run hit an infrastructure failure, such as a provider error or a framework error, is shown but not counted. If the candidate was the side that failed, the same command grades it again.
+Type the number of your baseline. The choice is kept until you run `uv run baseline` again.
 
-The baseline choice is stored in `var/baseline.json`. Reports are saved as Markdown and JSON in `var/reports/`.
+**2. Grade the candidate** on the same tasks as the baseline, with `uv run grade` as above.
 
-**Score.** The report starts with a weighted score per run, using the weights in `scoring.toml`: functional correctness 55, regression prevention 15, code quality 10, repository conventions 10, cost efficiency 7 and execution efficiency 3.
-- Code quality and repository conventions are not measured yet, so the most a run can score is 80.
-- A task without a submission scores 0 on correctness and regressions.
-- Cost and time are relative to the other run, on the tasks where both runs submitted a patch.
-- Change the weights in `scoring.toml` (they must add up to 1), or point to another file with `--scoring`. Scores are recomputed each time, with no new runs.
+**3. Evaluate the candidate:**
 
-In a terminal, `evaluate` draws the report with [rich](https://github.com/Textualize/rich): aligned tables, with gains in green and losses in red. When the output is piped or redirected, or with `--plain`, it prints the same report as Markdown. `--no-save` skips the saved files.
+```sh
+uv run evaluate
+```
+
+It names the baseline and asks which run to evaluate:
+
+```
+You will be evaluating against this baseline:
+  codex-0.179.0-deepseek-v4-flash (tested on 19/12/2026 16:23 hours UTC; 5 tasks, 3 resolved)
+
+Which run do you want to evaluate?
+  1. claude-code-2.1.352-deepseek-v4-flash (tested on 19/12/2026 16:43 hours UTC; 5 tasks, 2 resolved)
+  ...
+```
+
+Type the number of the candidate. `evaluate` only reads the recorded runs (no microVM, no model, no API key), so you can run it as often as you like.
+
+**The report** compares the two runs on the tasks both graded:
+- tasks resolved, and tasks gained or lost;
+- compliance with the `django/**/*.py` rule;
+- tokens, cost, time and tool use;
+- new code-quality and convention findings;
+- why attempts ended without a patch.
+
+If the runs share no task, or the candidate lacks some of the baseline's tasks, the report gives the `grade` command to run. Tasks where either side hit an infrastructure failure are shown but not counted.
+
+**The score** closes the report, out of 100 per run, using the weights in `scoring.toml`:
+
+| Component | Weight |
+| --- | ---: |
+| Functional correctness | 55 |
+| Regression prevention | 15 |
+| Code quality | 10 |
+| Repository conventions | 10 |
+| Cost efficiency | 7 |
+| Execution efficiency | 3 |
+
+Edit the weights and run `uv run evaluate` again; no new grading is needed. A component neither run measured (for example, quality against a baseline graded before it existed) is shown as not measured.
+
+The report is saved as Markdown and JSON in `var/reports/`, and its last lines give the paths.
+
+## Tests
+
+```sh
+uv run pytest
+```

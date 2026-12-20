@@ -30,7 +30,8 @@ from pathlib import Path
 from typing import Any, Callable, Sequence, TextIO
 
 from agent_evaluation.records import inference_summary
-from agent_evaluation.scoring import COMPONENTS, LABELS, DEFAULT_SCORING, Scoring, ScoringError, load_scoring, score
+from agent_evaluation.quality import describe_finding
+from agent_evaluation.scoring import QUALITY_COMPONENTS, quality_component, COMPONENTS, LABELS, DEFAULT_SCORING, Scoring, ScoringError, load_scoring, score
 
 DEFAULT_VAR = Path("var")
 BASELINE_FILE = "baseline.json"
@@ -78,8 +79,16 @@ class Run:
         started = self.started
         return f"tested on {started:%d/%m/%Y %H:%M} hours UTC" if started else "test time unknown"
 
+    @property
+    def quality_enabled(self) -> bool:
+        """Whether `grade` measured code quality and conventions in this run (run.json)."""
+        return bool((self.metadata.get("quality") or {}).get("enabled"))
+
     def tasks(self) -> dict[str, "Task"]:
-        return {instance: Task.of(record, self.path / instance) for instance, record in self.records.items()}
+        return {
+            instance: Task.of(record, self.path / instance, quality_enabled=self.quality_enabled)
+            for instance, record in self.records.items()
+        }
 
     def option(self) -> str:
         tasks = self.tasks().values()
@@ -143,9 +152,11 @@ class Task:
     model_time: float | None
     tool_calls: int
     tools: dict[str, int] | None
+    quality: dict[str, Any] | None = None  # the record's `quality`, as `grade` measured it
+    quality_enabled: bool = False
 
     @classmethod
-    def of(cls, record: dict[str, Any], task_dir: Path) -> "Task":
+    def of(cls, record: dict[str, Any], task_dir: Path, *, quality_enabled: bool = False) -> "Task":
         log = task_dir / "inference.jsonl"
         usage = inference_summary(log) if log.is_file() else (record.get("inference") or {})
         notes = [n.get("code") for n in (record.get("notes") or {}).get("items") or [] if isinstance(n, dict)]
@@ -180,7 +191,16 @@ class Task:
             model_time=usage.get("model_time_s"),
             tool_calls=int(usage.get("tool_calls") or 0),
             tools=usage.get("tools"),
+            quality=record.get("quality") if isinstance(record.get("quality"), dict) else None,
+            quality_enabled=quality_enabled,
         )
+
+    def new_findings(self, component: str) -> int | None:
+        """New code_quality or repository_conventions findings; None if not measured."""
+        if not self.quality or self.quality.get("status") != "completed":
+            return None
+        value = (self.quality.get("new") or {}).get(component)
+        return value if isinstance(value, int) and value >= 0 else None
 
     @property
     def tool_time(self) -> float | None:
@@ -421,13 +441,6 @@ def build_report(comparison: Comparison, scoring: Scoring | None = None) -> list
     changes = comparison.changes()
     b_tasks, c_tasks = b_run.tasks(), c_run.tasks()
 
-    if scoring is not None:  # one line here; the full score closes the report
-        result = score(comparison, scoring)
-        b_total, c_total = result["baseline"]["total"], result["candidate"]["total"]
-        possible = result["measured_weight"]
-        blocks.append(Block("text", f"**Score:** baseline **{_points(b_total)}**, candidate **{_points(c_total)}** "
-                                    f"out of {possible:g} (details in Score, at the end)."))
-
     blocks.append(Block("heading", "Tasks resolved"))
     blocks.append(Block("text", f"Baseline resolved **{bt['resolved']} of {bt['tasks']}**, "
                                 f"candidate **{ct['resolved']} of {ct['tasks']}**."))
@@ -512,6 +525,8 @@ def build_report(comparison: Comparison, scoring: Scoring | None = None) -> list
         ]))
         blocks.append(Block("text", "Each attempt's `agent.stdout`, `agent.stderr` and `inference.jsonl` hold the details."))
 
+    blocks += quality_blocks(comparison)
+
     blocks.append(Block("heading", "Per task"))
     rows = []
     for i in comparison.shared:
@@ -522,6 +537,82 @@ def build_report(comparison: Comparison, scoring: Scoring | None = None) -> list
                          numeric_from=2, group=2))
     if scoring is not None:
         blocks += score_blocks(comparison, scoring, changes)
+    blocks.append(closing_block(comparison, scoring))
+    return blocks
+
+
+def closing_block(comparison: Comparison, scoring: Scoring | None) -> Block:
+    """The report's last line, where a terminal leaves the reader: the tasks and the score."""
+    counted, skipped = len(comparison.counted), len(comparison.excluded)
+    tasks = f"the {counted} task{'s' * (counted != 1)} both runs graded"
+    if skipped:
+        tasks += f" ({skipped} more not counted after an infrastructure failure)"
+    if scoring is None:
+        return Block("text", f"Compared on {tasks}.")
+    result = score(comparison, scoring)
+    return Block("text", f"**Final score** on {tasks}: baseline **{_points(result['baseline']['total'])}**, "
+                         f"candidate **{_points(result['candidate']['total'])}**, "
+                         f"out of {result['measured_weight']:g}.")
+
+
+MAX_LISTED_FINDINGS = 8
+
+
+def quality_blocks(comparison: Comparison) -> list[Block]:
+    """New findings in the touched files, as `grade` measured them in the evaluation microVM."""
+    b_run, c_run = comparison.baseline, comparison.candidate
+    blocks = [Block("heading", "Code quality and conventions")]
+    if not (b_run.quality_enabled or c_run.quality_enabled):
+        return blocks + [Block("text", "Not measured: both runs were graded without the quality analysis.")]
+    b_tasks, c_tasks = b_run.tasks(), c_run.tasks()
+    blocks.append(Block("text", "Findings the patch adds to the Python files it touches, compared with the same "
+                                "files before the patch. Conventions: the repository's black, isort and flake8 "
+                                "with its own configuration; code quality: ruff bug and complexity rules, radon "
+                                "complexity above 10, and pylint duplicate code. "
+                                "A suppression comment the patch adds counts against the check it silences."))
+    rows: list[list[str | Cell]] = []
+    sides = (("baseline", b_run, b_tasks), ("candidate", c_run, c_tasks))
+    totals: dict[str, dict[str, Any]] = {}
+    for name, run, tasks in sides:
+        measured = [tasks[i] for i in comparison.counted if tasks[i].new_findings("code_quality") is not None]
+        totals[name] = {
+            "measured": len(measured) if run.quality_enabled else None,
+            "repository_conventions": sum(t.new_findings("repository_conventions") or 0 for t in measured),
+            "code_quality": sum(t.new_findings("code_quality") or 0 for t in measured),
+            # measured in this run, yet no value: the analysis failed or did not run
+            "unscored": [f"{t.instance_id} ({str((t.quality or {}).get('reason') or 'no quality record')[:200]})"
+                         for t in (tasks[i] for i in comparison.counted)
+                         if run.quality_enabled and quality_component(t, "code_quality") is None],
+        }
+    b, c = totals["baseline"], totals["candidate"]
+
+    def value(totals: dict[str, Any], key: str) -> str:
+        return "not measured" if totals["measured"] is None else str(totals[key])
+
+    for key, label in (("measured", "Patches analysed"), ("repository_conventions", "New convention findings"),
+                       ("code_quality", "New code-quality findings")):
+        rows.append([label, value(b, key), value(c, key),
+                     _change(b[key], c[key]) if b["measured"] is not None and c["measured"] is not None else ""])
+    blocks.append(_table(["", "Baseline", "Candidate", "Change"], rows))
+    lines = []
+    for name, run, tasks in sides:
+        if not run.quality_enabled:
+            lines.append(f"{name.capitalize()}: graded without the quality analysis (before it existed, or with "
+                         "`--no-quality`).")
+            continue
+        found = [(i, f) for i in comparison.counted for f in (tasks[i].quality or {}).get("findings") or []
+                 if isinstance(f, dict)]
+        if not found:
+            lines.append(f"{name.capitalize()}: no new findings.")
+            continue
+        listed = "; ".join(describe_finding(f) for _, f in found[:MAX_LISTED_FINDINGS])
+        more = f" (and {len(found) - MAX_LISTED_FINDINGS} more in attempts.jsonl)" if len(found) > MAX_LISTED_FINDINGS else ""
+        lines.append(f"{name.capitalize()}: {listed}{more}")
+    for name in ("baseline", "candidate"):
+        if totals[name]["unscored"]:
+            lines.append(f"{name.capitalize()}: not analysed, so not scored on quality for either run: "
+                         + "; ".join(totals[name]["unscored"]))
+    blocks.append(Block("bullets", items=lines))
     return blocks
 
 
@@ -562,7 +653,12 @@ def score_blocks(comparison: Comparison, scoring: Scoring, changes: dict[str, li
     notes = []
     missing = [LABELS[c].lower() for c in COMPONENTS if c not in result["measured"]]
     if missing:
-        notes.append(f"Not measured yet: {', '.join(missing)}. The most a run can score is {possible:g}.")
+        notes.append(f"Not measured on both runs: {', '.join(missing)}. The most a run can score is {possible:g}.")
+    quality = [c for c in QUALITY_COMPONENTS if c in result["measured"]]
+    if quality:
+        notes.append(f"Code quality and conventions score 1 / (1 + new findings) per task, on the "
+                     f"{result['applies_to'][quality[0]]} tasks measured on both runs; a patch that never reached "
+                     "the analysis scores 0.")
     tasks = len(comparison.counted)
     if tasks:
         notes.append(f"Scored on {tasks} task{'s' * (tasks != 1)}: one task's functional correctness is worth "
@@ -593,8 +689,7 @@ def scope_blocks(comparison: Comparison) -> list[Block]:
                           "Grade the candidate on the baseline's tasks:"),
             Block("code", grade_command(c_run, b_run, list(b_run.records))),
         ]
-    count = len(comparison.shared)
-    blocks = [Block("text", f"Compared on the **{count}** task{'s' * (count != 1)} both runs graded.")]
+    blocks: list[Block] = []  # the number of tasks compared closes the report, with the score
     notes = []
     if comparison.only_candidate:
         notes.append(

@@ -84,6 +84,10 @@ from agent_evaluation.sandbox import (
     execution_sandbox,
 )
 from agent_evaluation.notes import RULES_VERSION, describe_notes, diagnose
+from agent_evaluation.quality import (
+    QualityTools, describe_quality, quality_not_run, quality_tag, quality_tools,
+    render_quality_dockerfile,
+)
 from agent_evaluation.records import RunRecorder, file_info, inference_summary, new_run_id, sha256, utc
 from agent_evaluation.sources import (
     GUEST_ARCHIVE,
@@ -119,6 +123,11 @@ class Environment:
     sandbox_tag: str
     context: Path  # build context holding tests/requirements/py3.txt
     rows: list[Instance] = field(default_factory=list)
+    # instance_id -> (quality image, its tools); empty when quality is not measured
+    quality: dict[str, tuple[str, QualityTools]] = field(default_factory=dict)
+
+    def quality_images(self) -> dict[str, QualityTools]:
+        return {tag: tools for tag, tools in self.quality.values()}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -160,6 +169,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-tests", action="store_true", help="do not run the hidden tests on the evaluation patch"
     )
     parser.add_argument(
+        "--no-quality",
+        action="store_true",
+        help="do not measure code quality and repository conventions of the evaluation patch",
+    )
+    parser.add_argument(
         "--check-only", action="store_true", help="only check the sandbox and gateway; do not run the agent"
     )
     parser.add_argument("--dry-run", action="store_true", help="print builds and sandbox operations without running them")
@@ -185,7 +199,7 @@ def main(
         rows = select(dataset, args.instances)
         gateway_config = load_gateway_config(args.gateway)
         model, model_source = choose_model(args.model, agent, gateway_config)
-        keys = {} if args.dry_run else provider_env(gateway_config, environ)
+        keys = {} if args.dry_run else provider_env(gateway_config.serving(model), environ)
         gateway_image = gateway_tag(args.gateway.parent)
         if not 0 < args.agent_timeout <= MAX_AGENT_TIMEOUT:
             raise GatewayError(f"--agent-timeout must be between 1 and {MAX_AGENT_TIMEOUT} seconds")
@@ -208,15 +222,16 @@ def main(
         )
         if not runner.dry_run:
             preflight(runner, out)
-        environments = resolve_environments(rows, agent, args.var, fetch)
+        tests = not (args.no_tests or args.check_only)
+        environments = resolve_environments(rows, agent, args.var, fetch, quality=tests and not args.no_quality)
         print_environments(environments, out)
         builder = ImageBuilder(runner, BENCHMARK_DOCKERFILE)
         build_images(environments, agent, runner, args.var, out)
         build_gateway_image(builder, gateway_image, args.gateway.parent, out)
-        tests = not (args.no_tests or args.check_only)
         tags = [environment.sandbox_tag for environment in environments.values()] + [gateway_image]
         if tests:  # evaluation microVMs use the environment image, without the agent
-            tags += [environment.env_tag for environment in environments.values()]
+            for environment in environments.values():
+                tags += list(environment.quality_images()) or [environment.env_tag]
         recorder = None
         if not args.check_only:
             recorder = RunRecorder(args.var / "runs", new_run_id(agent.name, agent.version, model), runner.dry_run)
@@ -296,8 +311,13 @@ def resolve_environments(
     var: Path,
     fetch: Fetch,
     dockerfile: Path = BENCHMARK_DOCKERFILE,
+    *,
+    quality: bool = False,
 ) -> dict[str, Environment]:
-    """Group rows by environment key. Only public fields are used."""
+    """Group rows by environment key. Only public fields are used.
+
+    With `quality`, each row also gets the quality image for its base commit's linter pins.
+    """
     dockerfile_sha256 = hashlib.sha256(dockerfile.read_bytes()).hexdigest()
     environments: dict[str, Environment] = {}
     for row in rows:
@@ -309,6 +329,9 @@ def resolve_environments(
                 key, env_tag(key), execution_sandbox_tag(key, agent), requirements.context
             )
         environments[key].rows.append(row)
+        if quality:
+            tools = quality_tools(task, var, fetch)
+            environments[key].quality[row.instance_id] = (quality_tag(key, tools), tools)
     return environments
 
 
@@ -320,6 +343,9 @@ def print_environments(environments: dict[str, Environment], out: TextIO) -> Non
     for environment in environments.values():
         print(f"  {environment.env_tag}  ({len(environment.rows)} tasks)", file=out)
         print(f"  {environment.sandbox_tag}", file=out)
+        for tag, tools in environment.quality_images().items():
+            versions = ", ".join(f"{name} {version}" for name, version in tools.versions.items())
+            print(f"  {tag}  ({versions}; conventions from {tools.source})", file=out)
 
 
 def build_images(
@@ -339,6 +365,14 @@ def build_images(
             print(f"build    {environment.sandbox_tag}", file=out)
             build_dir = var / "builds" / slug(environment.sandbox_tag)
             builder.build_execution_sandbox(environment.env_tag, agent, environment.sandbox_tag, build_dir)
+        for tag, tools in environment.quality_images().items():
+            if builder.exists(tag):
+                print(f"build    {tag} exists", file=out)
+            else:
+                print(f"build    {tag}", file=out)
+                builder.build_generated(
+                    render_quality_dockerfile(environment.env_tag, tools), tag, var / "builds" / slug(tag)
+                )
 
 
 def build_gateway_image(builder: ImageBuilder, tag: str, gateway_dir: Path, out: TextIO) -> None:
@@ -411,6 +445,7 @@ def run_metadata(
         "images": {
             "environments": {e.key: e.env_tag for e in environments.values()},
             "execution_sandboxes": [e.sandbox_tag for e in environments.values()],
+            "quality": sorted({tag for e in environments.values() for tag in e.quality_images()}),
             "gateway": gateway_image,
         },
         "gateway": {
@@ -425,6 +460,12 @@ def run_metadata(
             "timeout": args.test_timeout,
             "command": "PYTHONPATH=/workspace python runtests.py --settings=test_sqlite --parallel=1 --noinput -v 2 "
             "<FAIL_TO_PASS and PASS_TO_PASS>; gis_tests with test_spatialite",
+        },
+        "quality": {
+            "enabled": any(e.quality for e in environments.values()),
+            "tools": {
+                tag: tools.describe() for e in environments.values() for tag, tools in e.quality_images().items()
+            },
         },
         "microsandbox": DryRunBackend.version(),
     }
@@ -447,7 +488,9 @@ async def run_all(
             f"{run.gateway_config.path}"
         )
     async with inference_gateway(
-        run.backend, run.gateway_config, gateway_image, keys, run.out, dry_run=run.dry_run, http_get=http_get
+        # The gateway serves only this run's model; the agent checks still cover every model server.
+        run.backend, run.gateway_config.serving(run.model), gateway_image, keys, run.out,
+        dry_run=run.dry_run, http_get=http_get,
     ) as gateway:
         return await run_tasks(run, gateway, environments, rows)
 
@@ -598,8 +641,11 @@ async def attempt_task(
         return
     # The agent's microVM is gone by now: one microVM at a time besides the gateway.
     evaluation = record["evaluation"]
+    quality_image = environment.quality.get(row.instance_id)
     if evaluation["classification"] not in GRADED_CLASSIFICATIONS:
         tests = not_run(f"evaluation patch {evaluation['classification']}")
+        if quality_image:
+            record["quality"] = quality_not_run(f"evaluation patch {evaluation['classification']}", quality_image[1])
     else:
         eval_name = eval_sandbox_name(task.instance_id, attempt)
         print(f"{prefix} tests running in microVM {eval_name} (deadline {run.test_timeout:g}s)", file=out, flush=True)
@@ -607,19 +653,26 @@ async def attempt_task(
             tests = await run_hidden_tests(
                 backend,
                 row,
-                image=environment.env_tag,
+                image=quality_image[0] if quality_image else environment.env_tag,
                 archive=archive,
                 evaluation_patch=evaluation["patch"],
                 name=eval_name,
                 output_dir=None if run.dry_run else task_dir,
                 timeout=run.test_timeout,
+                quality=quality_image[1] if quality_image else None,
             )
         except BaseException as exc:
             record["tests"] = {"status": "error", "reason": f"{type(exc).__name__}: {exc}", "resolved": None}
+            if quality_image:
+                record["quality"] = quality_not_run(f"{type(exc).__name__}: {exc}", quality_image[1])
             raise
         print(f"{prefix} microVM {eval_name} deleted", file=out)
+        if "quality" in tests:
+            record["quality"] = tests.pop("quality")
     record["tests"] = tests
     print_tests(tests, prefix, out)
+    if "quality" in record:
+        print(f"{prefix} quality {describe_quality(record['quality'])}", file=out)
     if tests["resolved"]:
         run.resolved.append(row.instance_id)
 
