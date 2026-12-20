@@ -35,6 +35,12 @@ baseline                        # choose the claude-code run
 evaluate                        # choose the codex run: the report compares it with Claude Code
 ```
 
+## Benchmark
+
+The tasks in [`benchmarks/`](benchmarks/README.md) come from [django_bench](https://github.com/xangy/django_bench), which builds them from merged `django/django` pull requests. `benchmarks/dataset.jsonl` holds one task per line, and `benchmarks/Dockerfile` builds their test environment.
+
+To grade on fewer tasks, or on newer ones, rebuild the dataset with django_bench and copy its `dataset.jsonl` and `Dockerfile` over the ones in `benchmarks/`. To keep the current dataset as well, save the new one elsewhere and pass it to `grade` with `--dataset`.
+
 ## Grade a harness
 
 ```sh
