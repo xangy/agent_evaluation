@@ -34,7 +34,7 @@ uv run pytest
 Options:
 - `--instance ID` (repeatable).
 - `--version`.
-- `--model` (a name from `gateway/gateway.toml`; defaults to its `default_model`).
+- `--model` (a name from `gateway/gateway.toml`). Without it, `grade` uses the agent definition's `model`, then the gateway's `default_model`.
 - `--gateway` (default `gateway/gateway.toml`).
 - `--smoke`.
 - `--agent-timeout SECONDS` (default 3600).

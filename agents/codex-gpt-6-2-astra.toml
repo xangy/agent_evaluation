@@ -1,0 +1,46 @@
+# Codex with GPT-6.2 Astra: the model is part of this harness. `grade` uses it
+# unless --model overrides it. Expensive; see gateway/gateway.toml.
+schema_version = 1
+name = "codex-gpt-6-2-astra"
+model = "gpt-6.2-astra"
+version = "0.179.0"
+provider_api = "openai-responses"
+
+[install]
+# The npm package is a wrapper; npm also installs the native linux-arm64 binary
+# from its optional dependencies.
+apt_packages = ["nodejs", "npm", "ca-certificates"]
+commands = [
+  "npm install --global --no-fund --no-audit --no-update-notifier @openai/codex@{version}",
+]
+verify = "codex --version"
+inventory = "npm ls --global --all --json"
+network = ["deb.debian.org", "registry.npmjs.org"]
+
+[run]
+gateway_env = { EVAL_GATEWAY_TOKEN = "{attempt_token}" }
+command = [
+  "codex", "exec",
+  "--model", "{model}",
+  "--json",
+  "--ephemeral",
+  # The microVM is the sandbox; Codex's own sandbox and approvals would block a headless run.
+  "--dangerously-bypass-approvals-and-sandbox",
+]
+prompt = "stdin"
+output = "codex-exec-json"
+collect = []
+
+[run.files]
+"~/.codex/config.toml" = '''
+model_provider = "eval_gateway"
+# The gateway refuses provider-side tools (ADR-0005). Codex otherwise adds its
+# web_search tool to every request, which fails the whole run.
+web_search = "disabled"
+
+[model_providers.eval_gateway]
+name = "Evaluation gateway"
+base_url = "{gateway_url}/v1"
+env_key = "EVAL_GATEWAY_TOKEN"
+wire_api = "responses"
+'''

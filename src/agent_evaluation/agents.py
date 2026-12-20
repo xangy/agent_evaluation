@@ -66,6 +66,7 @@ class AgentDefinition:
     prompt: str
     output: str
     collect: tuple[str, ...]
+    model: str | None = None  # the harness's model: a name from gateway/gateway.toml
 
     def with_version(self, version: str | None) -> AgentDefinition:
         if version is None:
@@ -143,6 +144,7 @@ def parse_agent(data: Mapping[str, Any], path: Path) -> AgentDefinition:
         prompt=prompt,
         output=_string(run, "output", f"{where} [run]"),
         collect=_strings(run, "collect", where, required=False),
+        model=_optional_string(data, "model", where),
     )
     # Fail at load time on misplaced placeholders, not halfway through an attempt.
     definition.rendered_install_commands()

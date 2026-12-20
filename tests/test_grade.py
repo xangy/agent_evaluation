@@ -1131,3 +1131,57 @@ def test_tool_time_is_agent_time_outside_model_calls():
     assert grade.tool_time({"duration_s": 515.0}, {"model_time_s": 462.889}) == 52.111
     assert grade.tool_time(None, {"model_time_s": 1.0}) is None
     assert grade.tool_time({"duration_s": 5.0}, {"model_time_s": None}) is None
+
+
+# The model as part of the harness
+
+
+def _agent_with_model(tmp_path, model):
+    path = tmp_path / "codex-with-model.toml"
+    text = (AGENTS / "codex.toml").read_text().replace('name = "codex"\n', f'name = "codex-with-model"\nmodel = "{model}"\n')
+    path.write_text(text)
+    return str(path)
+
+
+def _grade_agent(tmp_path, monkeypatch, agent, *args):
+    monkeypatch.chdir(ROOT)
+    backend, out = FakeBackend(), io.StringIO()
+    argv = [agent, "--instance", "django__django-21127", "--var", str(tmp_path / "var"),
+            "--gateway", gateway_path(tmp_path), "--dataset", str(DATASET), *args]
+    code = grade.main(argv, out=out, runner=FakeRunner(), backend=backend, fetch=fake_fetch(),
+                      environ={"OPENROUTER_API_KEY": "sk-or-test"}, http_get=lambda url, t: 200 if backend.started else 0)
+    return code, out.getvalue(), backend
+
+
+def test_agent_definition_model_is_used_unless_model_option_overrides_it(tmp_path, monkeypatch):
+    agent = _agent_with_model(tmp_path, "lan-model")
+    code, out, backend = _grade_agent(tmp_path, monkeypatch, agent)
+    assert code == 0 and backend.agent_runs[0]["argv"][:4] == ["codex", "exec", "--model", "lan-model"]
+    assert "model lan-model (from model in " in out
+    (run_dir,) = (tmp_path / "var" / "runs").iterdir()
+    metadata = json.loads((run_dir / "run.json").read_text())
+    assert metadata["model"] == "lan-model" and metadata["model_source"].startswith("model in ")
+
+    code, out, backend = _grade_agent(tmp_path / "override", monkeypatch, agent, "--model", MODEL)
+    assert code == 0 and backend.agent_runs[0]["argv"][3] == MODEL and "(from --model)" in out
+
+
+def test_agent_without_model_uses_the_gateway_default(tmp_path, monkeypatch):
+    code, out, _ = _grade_agent(tmp_path, monkeypatch, agent_path("codex"))
+    assert code == 0 and f"model {MODEL} (from default_model in " in out
+
+
+def test_agent_model_missing_from_gateway_is_an_error(tmp_path, monkeypatch, capsys):
+    code, _, backend = _grade_agent(tmp_path, monkeypatch, _agent_with_model(tmp_path, "not-configured"))
+    assert code == 2 and not backend.calls
+    err = capsys.readouterr().err
+    assert "not-configured" in err and "(from model in " in err
+
+
+@pytest.mark.parametrize("path", SHIPPED_AGENTS, ids=lambda p: p.name)
+def test_shipped_agent_models_are_in_the_shipped_gateway(path):
+    from agent_evaluation.gateway import load_gateway_config
+
+    agent = load_agent(str(path), AGENTS)
+    if agent.model:
+        assert load_gateway_config(ROOT / "gateway" / "gateway.toml").model(agent.model)

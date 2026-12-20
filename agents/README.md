@@ -1,6 +1,6 @@
 # Agent definitions
 
-Each file here tells the orchestrator how to add one coding agent to the execution microVM that holds the Django repository at `base_commit`. The orchestrator reads it with the standard `tomllib`. A file describes only the agent. The model, prompt variant and budget belong to the experiment configuration.
+Each file here tells the orchestrator how to add one coding agent to the execution microVM that holds the Django repository at `base_commit`. The orchestrator reads it with the standard `tomllib`. A file describes one harness: the agent, its configuration and, optionally, its model. The task instructions and limits belong to the benchmark run, and are the same for every harness.
 
 ## Fields
 
@@ -9,6 +9,7 @@ Each file here tells the orchestrator how to add one coding agent to the executi
 | `schema_version` | yes | Format version of this file. Currently `1`. |
 | `name` | yes | Agent identifier used on the CLI (`--agent`) and in the results store |
 | `version` | yes | Exact agent version installed by default. `--version` on the CLI overrides it. Ranges, tags and `latest` are rejected. |
+| `model` | no | The harness's model: a name from `gateway/gateway.toml`. `grade` uses `--model` if given, then this, then the gateway's `default_model`. `run.json` records the model and where it came from (`model_source`). |
 | `provider_api` | yes | API the agent speaks to the gateway: `anthropic-messages`, `openai-responses` or `openai-chat` |
 | `install.apt_packages` | no | Debian packages the agent needs, installed from the base image's Debian release |
 | `install.commands` | yes | Shell commands run as root during the image build. `{version}` is replaced with the requested version. |

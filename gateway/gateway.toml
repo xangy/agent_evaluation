@@ -35,6 +35,16 @@ litellm_model = "openrouter/z-ai/glm-5.3-flash"
 api_base = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
 
+# OpenRouter, paid, expensive: about $8 per million input tokens ($0.40 when
+# cached) and $40 per million output tokens. No dated id; the snapshot is
+# openai/gpt-6.2-astra-20261117. Supports tool calls; 1M context. The name
+# matches OpenAI's model id, so Codex finds its metadata for this model.
+[[models]]
+name = "gpt-6.2-astra"
+litellm_model = "openrouter/openai/gpt-6.2-astra"
+api_base = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+
 # OpenRouter's free tier: 20 requests a minute, 1,000 a day once $10 of credits
 # have been bought (50 otherwise). Free providers may log or train on prompts,
 # depending on the account's privacy settings.

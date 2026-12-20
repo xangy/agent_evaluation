@@ -184,7 +184,7 @@ def main(
         dataset = load_dataset(args.dataset)
         rows = select(dataset, args.instances)
         gateway_config = load_gateway_config(args.gateway)
-        model = gateway_config.model(args.model or gateway_config.default_model).name
+        model, model_source = choose_model(args.model, agent, gateway_config)
         keys = {} if args.dry_run else provider_env(gateway_config, environ)
         gateway_image = gateway_tag(args.gateway.parent)
         if not 0 < args.agent_timeout <= MAX_AGENT_TIMEOUT:
@@ -200,7 +200,7 @@ def main(
     try:
         if backend is None:
             backend = DryRunBackend(out) if args.dry_run else MicrosandboxBackend()
-        print(f"agent    {agent.name} {agent.version} ({agent.path}), model {model}", file=out)
+        print(f"agent    {agent.name} {agent.version} ({agent.path}), model {model} (from {model_source})", file=out)
         print(
             f"dataset  {dataset.path} (sha256 {dataset.sha256[:12]}, "
             f"{len(rows)} of {len(dataset.instances)} rows)",
@@ -222,6 +222,7 @@ def main(
             recorder = RunRecorder(args.var / "runs", new_run_id(agent.name, agent.version, model), runner.dry_run)
             recorder.start(
                 run_metadata(agent, model, dataset, rows, environments, gateway_config, gateway_image, args)
+                | {"model_source": model_source}
             )
             print(f"run      {recorder.dir}", file=out)
         run = Run(
@@ -368,6 +369,20 @@ class Run:
     test_timeout: float = DEFAULT_TEST_TIMEOUT
     resolved: list[str] = field(default_factory=list)
     records: list[dict[str, object]] = field(default_factory=list)
+
+
+def choose_model(requested: str | None, agent: AgentDefinition, gateway_config: GatewayConfig) -> tuple[str, str]:
+    """--model, else the agent definition's `model`, else the gateway's default_model."""
+    if requested:
+        name, source = requested, "--model"
+    elif agent.model:
+        name, source = agent.model, f"model in {agent.path}"
+    else:
+        name, source = gateway_config.default_model, f"default_model in {gateway_config.path}"
+    try:
+        return gateway_config.model(name).name, source
+    except GatewayError as exc:
+        raise GatewayError(f"{exc} (from {source})") from exc
 
 
 def run_metadata(
